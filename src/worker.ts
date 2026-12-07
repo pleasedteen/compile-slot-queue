@@ -18,7 +18,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { loadWorkerConfig, type WorkerConfig } from './config';
-import { errText, sleep } from './util';
+import { errText, newClaimId, sleep } from './util';
 import type { CompileInput, TaskResult } from './types';
 
 interface ClaimLease {
@@ -42,6 +42,8 @@ interface ClaimResponse {
   yielded: boolean;
   headId?: string;
   headYieldCount?: number;
+  replay?: boolean;
+  claimId?: string;
 }
 
 interface Execution {
@@ -73,32 +75,96 @@ async function main(): Promise<void> {
   let tickBusy = false;
 
   log(
-    `启动 server=${cfg.serverUrl} concurrency=${cfg.concurrency} poll=${cfg.pollMs}ms killGrace=${cfg.killGraceMs}ms mock=${MOCK_SCRIPT}`,
+    `启动 entries=[${cfg.serverUrls.join(', ')}] concurrency=${cfg.concurrency} poll=${cfg.pollMs}ms killGrace=${cfg.killGraceMs}ms mock=${MOCK_SCRIPT}`,
   );
 
+  // 当前优先使用的入口下标。正常情况下所有请求粘在同一个入口；
+  // 该入口连接失败/超时/5xx 时轮换到下一个存活入口，无需重启 worker、不改地址配置。
+  let entryIndex = 0;
+  // 入口健康记忆：连续失败的入口被标记为 down，后续请求直接跳过，不再先撞一次死入口；
+  // 冷却取较短值（3s），既避免每个请求都撞死入口，又能在入口滚动重启恢复后快速重新接纳。
+  // 任一入口一旦成功返回，就把它的失败记录清零，恢复粘滞。
+  const ENTRY_DOWN_COOLDOWN_MS = 3000;
+  const downUntil = new Map<number, number>();
+  const entryAt = (i: number) => cfg.serverUrls[((i % cfg.serverUrls.length) + cfg.serverUrls.length) % cfg.serverUrls.length];
+  const isDown = (i: number) => (downUntil.get(i) ?? 0) > Date.now();
+
+  function rotateEntry(reason: string, fromIndex: number): number {
+    if (cfg.serverUrls.length <= 1) return fromIndex;
+    // 标记当前入口短时不可用（冷却），避免每次请求都先撞死入口
+    downUntil.set(fromIndex, Date.now() + ENTRY_DOWN_COOLDOWN_MS);
+    const old = entryAt(fromIndex);
+    let next = fromIndex;
+    for (let step = 1; step <= cfg.serverUrls.length; step += 1) {
+      const cand = (fromIndex + step) % cfg.serverUrls.length;
+      if (!isDown(cand)) {
+        next = cand;
+        break;
+      }
+    }
+    if (next === fromIndex) next = (fromIndex + 1) % cfg.serverUrls.length; // 全挂时仍轮流尝试恢复
+    entryIndex = next;
+    if (next !== fromIndex) log(`入口切换：${old} 不可用（${reason}）-> 改用存活入口 ${entryAt(next)}`);
+    return next;
+  }
+
+  function markHealthy(idx: number): void {
+    if (downUntil.delete(idx)) {
+      log(`入口 ${entryAt(idx)} 恢复可用`);
+    }
+    entryIndex = idx; // 成功后粘回该入口
+  }
+
+  /**
+   * 发一次 HTTP 请求；网络错误/超时/5xx 时自动跳过被标记不可用的入口并重试，
+   * 直到拿到一个入口的明确 HTTP 响应（含 4xx）或所有入口都试过一轮。
+   * 4xx 是业务响应（fencing/参数错误），说明入口存活，不触发切换。
+   */
   async function httpCall(
     method: string,
     path: string,
     body?: unknown,
     timeoutMs = 5000,
-  ): Promise<{ status: number; json: any }> {
-    const res = await fetch(`${cfg.serverUrl}${path}`, {
-      method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    let json: any = null;
-    try {
-      json = await res.json();
-    } catch {
-      /* 204 或非 JSON */
+  ): Promise<{ status: number; json: any; url: string }> {
+    const total = cfg.serverUrls.length;
+    let lastErr: unknown;
+    // 候选顺序：从当前入口开始，优先取未被标记不可用的；若全部在冷却则退化为全部入口
+    const candidates: number[] = [];
+    for (let step = 0; step < total; step += 1) candidates.push((entryIndex + step) % total);
+    const healthy = candidates.filter((i) => !isDown(i));
+    const order = healthy.length > 0 ? healthy : candidates;
+    for (const idx of order) {
+      const url = entryAt(idx);
+      try {
+        const res = await fetch(`${url}${path}`, {
+          method,
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        let json: any = null;
+        try {
+          json = await res.json();
+        } catch {
+          /* 204 或非 JSON */
+        }
+        if (res.status >= 500) {
+          lastErr = new Error(`HTTP_${res.status}`);
+          rotateEntry(`status ${res.status}`, idx);
+          continue;
+        }
+        markHealthy(idx);
+        return { status: res.status, json, url };
+      } catch (e) {
+        lastErr = e;
+        rotateEntry(errText(e), idx);
+      }
     }
-    return { status: res.status, json };
+    throw lastErr instanceof Error ? lastErr : new Error('所有队列入口均不可用');
   }
 
-  /** 终态上报：网络错误/5xx 无限重试到约 30s，保证服务重启恢复后能送达 */
-  async function postTerminal(path: string, body: unknown): Promise<{ status: number; json: any }> {
+  /** 终态上报：网络错误/5xx 无限重试到约 30s，保证入口重启/故障切换恢复后能送达 */
+  async function postTerminal(path: string, body: unknown): Promise<{ status: number; json: any; url: string }> {
     for (let attempt = 1; attempt <= 60; attempt += 1) {
       try {
         const r = await httpCall('POST', path, body, 5000);
@@ -106,7 +172,7 @@ async function main(): Promise<void> {
         log(`终态上报收到 ${r.status}，第 ${attempt} 次重试`);
       } catch (e) {
         if (attempt === 1 || attempt % 5 === 0) {
-          log(`终态上报网络失败（${errText(e)}），继续重试以等待队列服务恢复`);
+          log(`终态上报网络失败（${errText(e)}），继续重试以等待队列入口恢复`);
         }
       }
       await sleep(500);
@@ -196,10 +262,13 @@ async function main(): Promise<void> {
     if (stallMs > 0 && Date.now() - ex.startedAt < stallMs) return; // 模拟无法续租
     ex.renewing = true;
     try {
+      // 续租超时收紧：明显短于心跳间隔，保证入口挂掉时能快速换入口，
+      // 不会因一个挂死连接占住整个续租周期（最坏两轮内必切到存活入口）。
+      const renewTimeout = Math.max(500, Math.min(1500, Math.floor(hbMs / 2)));
       const r = await httpCall('POST', `/api/leases/${encodeURIComponent(ex.leaseId)}/renew`, {
         workerId: cfg.workerId,
         token: ex.token,
-      });
+      }, renewTimeout);
       if (r.status === 200) {
         if (cfg.verbose) log(`续租成功 ${ex.taskId} epoch=${ex.epoch} expiresAt=${r.json.expiresAt}`);
         return;
@@ -366,20 +435,45 @@ async function main(): Promise<void> {
     }
   }
 
+  /**
+   * 拉活。claimId 是本次“拉活意图”的幂等键：
+   *  - 一次意图从首次请求到拿到明确 HTTP 响应（200/204/4xx）期间始终复用同一 claimId；
+   *  - 若领活成功但回包丢失（连接被断开），换入口带着同一 claimId 重试，
+   *    服务端返回同一条原租约（replay=true），mock 只开跑一次、让行最多扣一次；
+   *  - 拿到明确响应后清空，下一轮拉活生成新的 claimId。
+   */
+  let pendingClaimId: string | null = null;
+
   async function claimOnce(): Promise<void> {
+    const claimId = pendingClaimId ?? newClaimId();
+    pendingClaimId = claimId;
     let r;
     try {
-      r = await httpCall('POST', '/api/claim', { workerId: cfg.workerId, concurrency: cfg.concurrency });
+      // claim 超时压到 2.5s：最坏情况下本入口不可达也能在 3s 内换入口派出任务
+      r = await httpCall(
+        'POST',
+        '/api/claim',
+        { workerId: cfg.workerId, concurrency: cfg.concurrency, claimId },
+        2500,
+      );
     } catch (e) {
-      if (!stopping) log(`领取任务失败（${errText(e)}），将重试`);
-      return;
+      if (!stopping) log(`领取任务失败（${errText(e)}），保留 claimId=${claimId} 换入口/下轮重试`);
+      return; // pendingClaimId 保留：服务端可能已派发，重试必须拿回原租约
     }
+    // 已拿到明确 HTTP 响应，本次意图结束
+    pendingClaimId = null;
     if (r.status === 204) return;
     if (r.status !== 200) {
       log(`claim 异常 status=${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
       return;
     }
-    startExecution(r.json as ClaimResponse);
+    const resp = r.json as ClaimResponse;
+    if (resp.replay === true) {
+      log(
+        `claimId=${claimId} 幂等重放命中：拿回原租约 lease=${resp.lease.id} task=${resp.task.id} epoch=${resp.lease.epoch}（由入口 ${r.url} 返回，不重复开跑）`,
+      );
+    }
+    startExecution(resp);
   }
 
   async function tick(): Promise<void> {

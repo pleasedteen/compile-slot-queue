@@ -122,6 +122,32 @@ export interface ControlMessage {
   createdAt: number;
 }
 
+/**
+ * 双入口共享的集群配置：首个入口首次建状态文件时写入，
+ * 之后所有入口（含重启后的入口）以文件中的持久化值为准，
+ * 保证“两个入口共用同一总额度与租约 TTL”。
+ */
+export interface ClusterConfig {
+  capacity: number;
+  leaseTtlMs: number;
+  heartbeatMs: number;
+  killGraceMs: number;
+  createdAt: number;
+}
+
+/**
+ * 一次 claim 的幂等记录。worker 为每次“拉活意图”生成一个 claimId，
+ * 领活成功但响应丢失时，带着同一 claimId 向另一个入口重试，
+ * 必须拿回同一条仍有效的原租约（只开跑一次、让行最多记一次）。
+ */
+export interface ClaimRecord {
+  claimId: string;
+  workerId: string;
+  taskId: string;
+  leaseId: string;
+  createdAt: number;
+}
+
 export interface PersistentState {
   version: 1;
   /** 下一个任务序号（同时作为任务 id 数字部分） */
@@ -130,6 +156,10 @@ export interface PersistentState {
   workers: Record<string, WorkerRecord>;
   /** 尚未被工作进程取走确认的控制消息 */
   controls: ControlMessage[];
+  /** 双入口共享的集群配置（首个入口初始化，后续入口沿用） */
+  cluster: ClusterConfig | null;
+  /** claimId -> 派发结果，用于跨入口幂等重试 */
+  claims: Record<string, ClaimRecord>;
 }
 
 /** 对外（查询 API）暴露的租约视图：绝不携带 token */

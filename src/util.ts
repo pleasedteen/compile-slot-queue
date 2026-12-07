@@ -8,6 +8,11 @@ export function newToken(): string {
   return randomBytes(24).toString('hex');
 }
 
+/** worker 侧一次“拉活意图”的幂等键；同一意图在多个入口间重试时保持不变 */
+export function newClaimId(): string {
+  return `claim_${randomUUID()}`;
+}
+
 export function newControlId(): string {
   return `ctl_${randomUUID()}`;
 }

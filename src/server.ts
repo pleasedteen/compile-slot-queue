@@ -45,8 +45,10 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
     sendJson(res, 200, {
       service: 'quota-yield-queue',
       status: 'ok',
+      entryId: config.entryId,
       serverTime: Date.now(),
       config: {
+        entryId: config.entryId,
         host: config.host,
         port: config.port,
         capacity: config.capacity,
@@ -61,7 +63,7 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
         'POST /api/tasks            {input, quota}',
         'GET  /api/tasks',
         'GET  /api/tasks/:id',
-        'POST /api/claim            {workerId, concurrency?}',
+        'POST /api/claim            {workerId, concurrency?, claimId?}  // claimId 幂等：回包丢失可换入口重试',
         'POST /api/leases/:id/renew   {workerId, token}',
         'POST /api/leases/:id/complete {workerId, token, ok, result?, error?}',
         'POST /api/leases/:id/ended    {workerId, token, reason?, signal?, exitCode?, note?}',
@@ -72,7 +74,7 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
   }
 
   if (method === 'GET' && pathname === '/health') {
-    sendJson(res, 200, { ok: true, serverTime: Date.now(), pid: process.pid });
+    sendJson(res, 200, { ok: true, serverTime: Date.now(), pid: process.pid, entryId: config.entryId });
     return;
   }
 
@@ -105,7 +107,7 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
   // POST /api/claim
   if (method === 'POST' && pathname === '/api/claim') {
     const body = await readJsonBody(req);
-    const outcome = service.claim(String(body?.workerId ?? ''), body?.concurrency);
+    const outcome = service.claim(String(body?.workerId ?? ''), body?.concurrency, body?.claimId);
     if (!outcome) {
       res.writeHead(204);
       res.end();
@@ -125,9 +127,16 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
       yielded: outcome.yielded,
       headId: outcome.headId,
       headYieldCount: outcome.headYieldCount,
+      replay: outcome.replay,
+      claimId: outcome.claimId,
+      entryId: config.entryId,
       serverTime: Date.now(),
     });
-    if (outcome.yielded) {
+    if (outcome.replay) {
+      console.log(
+        `[scheduler] claimId=${outcome.claimId} 幂等重放：返回原租约 lease=${outcome.lease.id} task=${outcome.task.id}（不重复派发）`,
+      );
+    } else if (outcome.yielded) {
       console.log(
         `[scheduler] 队首 ${outcome.headId} 额度不足，发出第 ${outcome.headYieldCount} 张让行许可 -> 派 ${outcome.task.id}(quota=${outcome.task.quota})`,
       );
@@ -233,6 +242,16 @@ export function main(): void {
   const store = new StateStore(config.dataFile);
   const service = new QueueService(store, config);
 
+  // 双入口集群配置对齐：首个入口持久化 capacity/TTL/heartbeat，后续入口沿用
+  const cluster = service.initClusterConfig();
+  if (cluster.mismatched) {
+    console.warn(
+      `[server] 警告：本入口启动参数(capacity=${config.capacity}, ttl=${config.leaseTtlMs}, heartbeat=${config.heartbeatMs}) ` +
+        `与状态文件中已持久化的集群配置(capacity=${cluster.persisted.capacity}, ttl=${cluster.persisted.leaseTtlMs}, heartbeat=${cluster.persisted.heartbeatMs}) 不一致，` +
+        '本入口将以共享状态文件中的集群配置为准，保证两个入口共用同一总额度与租约参数',
+    );
+  }
+
   // 重启恢复：立即扫描一次，把停机期间到期的租约转入 expired 并下发取消
   const recovered = service.recover();
   const server = createServer(service, config);
@@ -251,10 +270,10 @@ export function main(): void {
 
   server.listen(config.port, config.host, () => {
     console.log(
-      `[server] 队列服务已启动 http://${config.host}:${config.port}`,
+      `[server] 队列入口 ${config.entryId} 已启动 http://${config.host}:${config.port} pid=${process.pid}`,
     );
     console.log(
-      `[server] 数据文件=${config.dataFile} 总额度=${config.capacity} 租约TTL=${config.leaseTtlMs}ms 续租间隔=${config.heartbeatMs}ms 扫描=${config.reaperIntervalMs}ms`,
+      `[server] 数据文件=${config.dataFile}(共享) 生效总额度=${cluster.persisted.capacity} 租约TTL=${cluster.persisted.leaseTtlMs}ms 续租间隔=${cluster.persisted.heartbeatMs}ms 扫描=${config.reaperIntervalMs}ms`,
     );
     const s = service.stats();
     console.log(
