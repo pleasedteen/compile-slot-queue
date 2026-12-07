@@ -1,0 +1,9 @@
+{
+  "name": "stuck-compile-demo",
+  "attempts": {
+    "1": { "mode": "hang", "durationMs": 30000, "ignoreTerm": true },
+    "2": { "mode": "ok", "durationMs": 800 }
+  },
+  "stallHeartbeatMs": 9000,
+  "workerExitAfterEnded": true
+}

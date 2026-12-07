@@ -1,0 +1,20 @@
+{
+  "name": "quota-yield-queue",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Persistent quota-aware task queue: head-of-line priority with at most two yield permits, lease takeover and fencing.",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node dist/test/integration.js",
+    "server": "node dist/src/server.js",
+    "worker": "node dist/src/worker.js",
+    "cli": "node dist/src/cli.js",
+    "mock": "node dist/src/mock-compile.js",
+    "demo": "bash scripts/demo.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}
