@@ -124,6 +124,17 @@ export interface ControlMessage {
 
 export interface PersistentState {
   version: 1;
+  /**
+   * 队列谱系身份：状态文件首次创建时生成的随机 UUID，随快照持久化。
+   * 同一份状态文件的服务重启（SIGTERM/崩溃后拉起）保持不变，因此客户端
+   * 绑定该 id 后可以区分“原队列恢复”与“新队列复用同一地址/状态路径”。
+   * 状态文件被删除并重新初始化时会得到新 id，从而触发目标不符防护。
+   */
+  queueId: string;
+  /** queueId 的同义别名（对外“目标身份”术语），始终与 queueId 同值 */
+  targetId: string;
+  /** queueId 首次生成时间（epoch ms） */
+  queueCreatedAt: number;
   /** 下一个任务序号（同时作为任务 id 数字部分） */
   nextSeq: number;
   tasks: Record<string, TaskRecord>;
@@ -171,6 +182,10 @@ export interface StatsWorkerLine {
 
 export interface QueueStats {
   serverTime: number;
+  /** 队列谱系身份（与 /health 的 queueId、X-Queue-Id 头一致） */
+  queueId: string;
+  /** queueId 的同义别名 */
+  targetId: string;
   capacity: number;
   heldQuota: number;
   activeQuota: number;

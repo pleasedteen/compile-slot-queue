@@ -19,6 +19,12 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { loadWorkerConfig, type WorkerConfig } from './config';
 import { errText, sleep } from './util';
+import {
+  identityRequestHeaders,
+  readIdentityHeader,
+  TargetMismatchError,
+  TARGET_MISMATCH_CODE,
+} from './target';
 import type { CompileInput, TaskResult } from './types';
 
 interface ClaimLease {
@@ -75,6 +81,68 @@ async function main(): Promise<void> {
   log(
     `启动 server=${cfg.serverUrl} concurrency=${cfg.concurrency} poll=${cfg.pollMs}ms killGrace=${cfg.killGraceMs}ms mock=${MOCK_SCRIPT}`,
   );
+  if (cfg.queueId) {
+    log(
+      `目标身份绑定 queueId=${cfg.queueId}${cfg.expectedDataFile ? ` stateFile=${cfg.expectedDataFile}` : ''}；` +
+        `运行中若该地址/状态路径被新队列复用且身份不符，将报“目标不符”并拒绝领取/取控制消息，原队列恢复后沿用原租约继续`,
+    );
+  } else {
+    log('未绑定队列身份（未提供 --queue-id / QUEUE_QUEUE_ID / --target-file）：兼容模式，不做目标身份校验');
+  }
+
+  // ------------------------------------------------------------------
+  // 目标身份防护：绑定 queueId 后，每个响应都必须回同一身份；
+  // 一旦发现被替换的新队列，进入 mismatch 状态：tick 只探活 /health，
+  // 不 claim、不 poll controls；在跑编译的续租定时器仍尝试原租约，
+  // 但身份不符时绝不按“租约失效”杀掉子进程。原队列（同 queueId）恢复后自动解除。
+  // ------------------------------------------------------------------
+  const guard = {
+    expectedId: cfg.queueId,
+    observedId: null as string | null,
+    mismatched: false,
+    lastWarnAt: 0,
+  };
+
+  function reportMismatch(actual: string | null, where: string): never {
+    const first = !guard.mismatched;
+    guard.mismatched = true;
+    guard.observedId = actual;
+    const now = Date.now();
+    if (first || now - guard.lastWarnAt > 3000) {
+      guard.lastWarnAt = now;
+      log(
+        `⚠ 目标不符（${where}）：绑定身份=${guard.expectedId ?? '(未绑定)'}，当前服务身份=${actual ?? '(响应未提供)'}；` +
+          `目标 ${cfg.serverUrl} 的地址或状态文件路径可能已被一个新队列复用。` +
+          `拒绝提交/领取任务/取走控制消息；在原队列恢复前，已启动的编译执行保留，不杀子进程。`,
+      );
+    }
+    throw new TargetMismatchError(guard.expectedId, actual);
+  }
+
+  function observeIdentity(actual: string | null, where: string): void {
+    if (!guard.expectedId) return;
+    if (actual && actual !== guard.expectedId) reportMismatch(actual, where);
+    if (actual === guard.expectedId && guard.mismatched) {
+      guard.mismatched = false;
+      log(`✅ 目标恢复匹配（${where}）：队列身份 ${actual} 与绑定一致；恢复领取/控制/续租，沿用原执行与原租约继续`);
+    }
+    if (actual) guard.observedId = actual;
+  }
+
+  /** 不符状态下只允许用 /health 探测原队列是否回来 */
+  async function probeTargetHealth(): Promise<void> {
+    try {
+      const res = await fetch(`${cfg.serverUrl}/health`, { signal: AbortSignal.timeout(2500) });
+      observeIdentity(readIdentityHeader(res.headers), 'GET /health');
+      const body = (await res.json().catch(() => null)) as { queueId?: string; targetId?: string } | null;
+      if (body?.queueId || body?.targetId) {
+        observeIdentity(body.queueId ?? body.targetId ?? null, 'GET /health.body');
+      }
+    } catch (e) {
+      if (e instanceof TargetMismatchError) return; // reportMismatch 已记录
+      // 服务暂时不可达（原队列重启窗口）：保持等待，下轮继续探测
+    }
+  }
 
   async function httpCall(
     method: string,
@@ -84,10 +152,14 @@ async function main(): Promise<void> {
   ): Promise<{ status: number; json: any }> {
     const res = await fetch(`${cfg.serverUrl}${path}`, {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers: {
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...identityRequestHeaders(cfg.queueId),
+      },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
     });
+    observeIdentity(readIdentityHeader(res.headers), `${method} ${path.split('?')[0]}`);
     let json: any = null;
     try {
       json = await res.json();
@@ -97,15 +169,31 @@ async function main(): Promise<void> {
     return { status: res.status, json };
   }
 
-  /** 终态上报：网络错误/5xx 无限重试到约 30s，保证服务重启恢复后能送达 */
+  /** 终态上报：网络错误/5xx/目标不符 无限重试到约 30s，保证服务重启或目标恢复后能送达 */
   async function postTerminal(path: string, body: unknown): Promise<{ status: number; json: any }> {
     for (let attempt = 1; attempt <= 60; attempt += 1) {
       try {
         const r = await httpCall('POST', path, body, 5000);
+        if (r.json?.error?.code === TARGET_MISMATCH_CODE) {
+          // 正常情况下 httpCall 的响应头校验会先抛 TargetMismatchError；
+          // 走到这里说明对端未回身份头，仍按“目标被替换”处理：保留结果并重试。
+          if (attempt === 1 || attempt % 5 === 0) {
+            log(`终态上报被拒 TARGET_MISMATCH（${path}），保留结果并继续重试，等待原队列恢复`);
+          }
+          await sleep(500);
+          continue;
+        }
         if (r.status < 500) return r;
         log(`终态上报收到 ${r.status}，第 ${attempt} 次重试`);
       } catch (e) {
-        if (attempt === 1 || attempt % 5 === 0) {
+        if (e instanceof TargetMismatchError) {
+          if (attempt === 1 || attempt % 5 === 0) {
+            log(
+              `终态上报遇到目标不符（期望 ${e.expectedQueueId ?? '?'} / 实际 ${e.actualQueueId ?? '?'}），` +
+                `原执行与租约保留，继续重试以等待原队列恢复`,
+            );
+          }
+        } else if (attempt === 1 || attempt % 5 === 0) {
           log(`终态上报网络失败（${errText(e)}），继续重试以等待队列服务恢复`);
         }
       }
@@ -205,6 +293,11 @@ async function main(): Promise<void> {
         return;
       }
       const code = r.json?.error?.code ?? `HTTP_${r.status}`;
+      if (code === TARGET_MISMATCH_CODE) {
+        // 服务端强制身份校验拒绝：guard 状态/告警已由响应头校验处理；
+        // 绝不能走租约 fencing 分支杀掉子进程——原队列恢复后还要靠同一租约续租。
+        return;
+      }
       if (r.status === 409 || r.status === 403 || r.status === 404) {
         log(`租约 ${ex.leaseId} 续租被拒（${code}），立即结束本次执行`);
         abortExecution(ex, `lease-fence-${code}`);
@@ -212,6 +305,11 @@ async function main(): Promise<void> {
         log(`续租异常 status=${r.status} code=${code}，下轮重试`);
       }
     } catch (e) {
+      if (e instanceof TargetMismatchError) {
+        // 目标被新队列替换：observeIdentity 已置位 guard.mismatched 并节流告警；
+        // 续租定时器继续运行，原队列（同一 queueId）恢复后下一次续租即成功并延长租约。
+        return;
+      }
       // 队列服务重启/网络抖动：租约绝对过期时间内执行可以继续，只重试
       log(`续租请求失败（${errText(e)}），执行继续，下个间隔重试`);
     } finally {
@@ -353,8 +451,10 @@ async function main(): Promise<void> {
     try {
       r = await httpCall('GET', `/api/workers/${encodeURIComponent(cfg.workerId)}/controls`);
     } catch (e) {
+      if (e instanceof TargetMismatchError) return; // 已报“目标不符”并置位，绝不取消息
       return; // 服务不可达时静默，续租/claim 路径会记录
     }
+    if (guard.mismatched) return;
     const msgs: Array<{ type: string; leaseId: string; reason: string }> = r.json?.controls ?? [];
     for (const msg of msgs) {
       if (msg.type !== 'cancel-lease') continue;
@@ -371,11 +471,13 @@ async function main(): Promise<void> {
     try {
       r = await httpCall('POST', '/api/claim', { workerId: cfg.workerId, concurrency: cfg.concurrency });
     } catch (e) {
+      if (e instanceof TargetMismatchError) return; // 目标不符：拒绝领取，guard 已记录
       if (!stopping) log(`领取任务失败（${errText(e)}），将重试`);
       return;
     }
     if (r.status === 204) return;
     if (r.status !== 200) {
+      if (r.json?.error?.code === TARGET_MISMATCH_CODE) return;
       log(`claim 异常 status=${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
       return;
     }
@@ -386,7 +488,13 @@ async function main(): Promise<void> {
     if (stopping || tickBusy) return;
     tickBusy = true;
     try {
+      if (guard.mismatched) {
+        // 目标被替换期间：只探测 /health 等原队列回来；不领取、不取控制消息。
+        await probeTargetHealth();
+        return;
+      }
       await pumpControls();
+      if (guard.mismatched) return; // 本轮 controls 响应刚发现身份被替换
       if (active.size < cfg.concurrency) await claimOnce();
     } catch (e) {
       log(`tick 异常: ${errText(e)}`);

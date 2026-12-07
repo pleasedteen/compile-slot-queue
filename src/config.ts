@@ -1,5 +1,7 @@
 /** 队列服务配置：可由命令行参数或 QUEUE_* 环境变量覆盖。 */
 
+import { resolveTarget } from './target';
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -81,13 +83,25 @@ export interface WorkerConfig {
   pollMs: number;
   killGraceMs: number;
   verbose: boolean;
+  /** 绑定的队列身份（--queue-id / QUEUE_QUEUE_ID / target.json）；null=不校验 */
+  queueId: string | null;
+  /** 目标绑定文件路径（--target-file / QUEUE_TARGET_FILE） */
+  targetFile: string | null;
+  /** 绑定文件中记录的状态文件路径（仅用于信息展示/可选比对） */
+  expectedDataFile: string | null;
+}
+
+function flagValue(args: string[], flag: string): string | undefined {
+  const i = args.indexOf(flag);
+  if (i !== -1 && args[i + 1] !== undefined) return args[i + 1];
+  return undefined;
 }
 
 export function loadWorkerConfig(argv: string[] = process.argv): WorkerConfig {
   const args = argv.slice(2);
   const getStr = (flag: string, envName: string, fallback: string): string => {
-    const i = args.indexOf(flag);
-    if (i !== -1 && args[i + 1] !== undefined) return args[i + 1];
+    const v = flagValue(args, flag);
+    if (v !== undefined) return v;
     return process.env[envName] ?? fallback;
   };
   const getInt = (flag: string, envName: string, fallback: number): number => {
@@ -105,14 +119,31 @@ export function loadWorkerConfig(argv: string[] = process.argv): WorkerConfig {
     }
     return fallback;
   };
-  const host = getStr('--server', 'QUEUE_URL', 'http://127.0.0.1:4100').replace(/\/+$/, '');
+  const explicitUrl = flagValue(args, '--server') ?? process.env.QUEUE_URL;
+  // --target-id 是 --queue-id 的同义别名；QUEUE_TARGET_ID 在 resolveTarget 中兜底
+  const queueIdArg = flagValue(args, '--queue-id') ?? flagValue(args, '--target-id');
+  const targetFile = flagValue(args, '--target-file') ?? process.env.QUEUE_TARGET_FILE ?? null;
+
+  // 目标解析：显式 --server/QUEUE_URL 优先，其次 target.json，最后默认地址；
+  // queueId 同样按 命令行 > 环境变量 > 绑定文件 取值。
+  const target = resolveTarget({
+    urlArg: explicitUrl ?? null,
+    queueIdArg: queueIdArg ?? null,
+    targetFileArg: targetFile,
+    env: process.env,
+    defaultUrl: 'http://127.0.0.1:4100',
+  });
+
   const defaultId = `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   return {
-    serverUrl: host,
+    serverUrl: target.url,
     workerId: getStr('--id', 'QUEUE_WORKER_ID', defaultId),
     concurrency: getInt('--concurrency', 'QUEUE_WORKER_CONCURRENCY', 1),
     pollMs: getInt('--poll-ms', 'QUEUE_POLL_MS', 200),
     killGraceMs: getInt('--kill-grace-ms', 'QUEUE_KILL_GRACE_MS', 800),
     verbose: args.includes('--verbose') || process.env.QUEUE_WORKER_VERBOSE === '1',
+    queueId: target.queueId,
+    targetFile,
+    expectedDataFile: target.dataFile,
   };
 }

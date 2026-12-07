@@ -62,6 +62,23 @@ export class QueueService {
     return this.store.state;
   }
 
+  /** 本队列谱系的稳定身份（随状态文件持久化；同文件重启不变） */
+  get queueId(): string {
+    return this.store.state.queueId;
+  }
+
+  /** 目标描述：供 /health、/api 与客户端绑定比对 */
+  targetInfo(): { queueId: string; targetId: string; queueCreatedAt: number; dataFile: string; host: string; port: number } {
+    return {
+      queueId: this.queueId,
+      targetId: this.store.state.targetId || this.queueId,
+      queueCreatedAt: this.store.state.queueCreatedAt,
+      dataFile: this.config.dataFile,
+      host: this.config.host,
+      port: this.config.port,
+    };
+  }
+
   // ---------------------------------------------------------------- 查询
 
   listTasks(): PublicTask[] {
@@ -94,6 +111,8 @@ export class QueueService {
 
     return {
       serverTime: now,
+      queueId: this.queueId,
+      targetId: this.store.state.targetId || this.queueId,
       capacity: this.config.capacity,
       heldQuota: totals.held,
       activeQuota: totals.active,

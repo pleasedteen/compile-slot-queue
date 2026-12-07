@@ -12,29 +12,60 @@
  *   node dist/src/cli.js stats
  *   node dist/src/cli.js wait T1 --timeout-ms 60000
  *
- * 也可用 --url http://host:port 或环境变量 QUEUE_URL。
+ * 连接地址: --url http://host:port 或环境变量 QUEUE_URL（默认 http://127.0.0.1:4100）。
+ * 目标身份防护（防止把任务投到复用同一地址/状态路径的新队列）：
+ *   --queue-id <queueId> 或环境变量 QUEUE_QUEUE_ID，或 --target-file target.json
+ *   （也可用 QUEUE_TARGET_FILE）。绑定后每个请求带 X-Queue-Id 并校验响应身份；
+ *   不符时打印“目标不符”并以退出码 1 拒绝操作（提交不会被错误队列接受）。
  */
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
+import {
+  identityRequestHeaders,
+  resolveTarget,
+  TargetMismatchError,
+  TARGET_MISMATCH_CODE,
+  verifyResponseIdentity,
+} from './target';
 import type { PublicTask } from './types';
 
 interface CliOpts {
   url: string;
+  queueId: string | null;
 }
 
 let urlOverride: string | undefined;
+let queueIdOverride: string | undefined;
+let targetFileOverride: string | undefined;
 
-/** 从 argv 中抽出全局 --url（可位于子命令前后，支持 --url=xxx），返回剩余参数 */
-function extractGlobalUrl(argv: string[]): string[] {
+/** 从 argv 中抽出全局目标参数（--url/--queue-id/--target-id/--target-file，
+ *  可位于子命令前后，支持 --flag=value），返回剩余参数。
+ *  --target-id 是 --queue-id 的同义别名（“目标身份”术语）。 */
+function extractGlobalTargetArgs(argv: string[]): string[] {
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--url') {
-      urlOverride = argv[++i];
+    if (a === '--url' || a === '--queue-id' || a === '--target-id' || a === '--target-file') {
+      const value = argv[++i];
+      if (a === '--url') urlOverride = value;
+      else if (a === '--queue-id' || a === '--target-id') queueIdOverride = value;
+      else targetFileOverride = value;
       continue;
     }
     if (a.startsWith('--url=')) {
       urlOverride = a.slice('--url='.length);
+      continue;
+    }
+    if (a.startsWith('--queue-id=')) {
+      queueIdOverride = a.slice('--queue-id='.length);
+      continue;
+    }
+    if (a.startsWith('--target-id=')) {
+      queueIdOverride = a.slice('--target-id='.length);
+      continue;
+    }
+    if (a.startsWith('--target-file=')) {
+      targetFileOverride = a.slice('--target-file='.length);
       continue;
     }
     rest.push(a);
@@ -42,22 +73,49 @@ function extractGlobalUrl(argv: string[]): string[] {
   return rest;
 }
 
-function baseUrl(): string {
-  return (urlOverride ?? process.env.QUEUE_URL ?? 'http://127.0.0.1:4100').replace(/\/+$/, '');
+function target(): CliOpts {
+  const t = resolveTarget({
+    urlArg: urlOverride ?? null,
+    queueIdArg: queueIdOverride ?? null,
+    targetFileArg: targetFileOverride ?? process.env.QUEUE_TARGET_FILE ?? null,
+    env: process.env,
+    defaultUrl: 'http://127.0.0.1:4100',
+  });
+  return { url: t.url, queueId: t.queueId };
 }
 
 async function api(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }> {
-  const res = await fetch(`${baseUrl()}${path}`, {
+  const t = target();
+  const res = await fetch(`${t.url}${path}`, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...identityRequestHeaders(t.queueId),
+    },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(10_000),
   });
+  // 客户端侧身份复核：即使服务端不强制请求头，响应头暴露了不同 queueId 也拒绝。
+  verifyResponseIdentity(res.headers, t.queueId);
   let json: any = null;
   try {
     json = await res.json();
   } catch {
     /* ignore */
+  }
+  // 服务端强制校验返回的 TARGET_MISMATCH：转成带“目标不符”的可读错误。
+  if (res.status === 409 && json?.error?.code === TARGET_MISMATCH_CODE) {
+    const actualId =
+      typeof json.error?.queueId === 'string'
+        ? json.error.queueId
+        : typeof json.error?.extra?.queueId === 'string'
+          ? json.error.extra.queueId
+          : null;
+    throw new TargetMismatchError(
+      t.queueId,
+      actualId,
+      typeof json.error?.message === 'string' ? json.error.message : undefined,
+    );
   }
   return { status: res.status, json };
 }
@@ -65,6 +123,14 @@ async function api(method: string, path: string, body?: unknown): Promise<{ stat
 function fail(message: string): never {
   console.error(`错误: ${message}`);
   process.exit(1);
+}
+
+/** 把目标不符错误转成可读的中文失败信息（主 catch 使用） */
+function describeFatal(e: unknown): string {
+  if (e instanceof TargetMismatchError) {
+    return `目标不符，已拒绝本次操作：${e.message}（code=${TARGET_MISMATCH_CODE}；请确认 --url/--queue-id/--target-file 指向的是同一个队列，而不是复用了相同地址或状态文件路径的新队列）`;
+  }
+  return String(e instanceof Error ? e.message : e);
 }
 
 function fmtTime(ts?: number): string {
@@ -247,7 +313,7 @@ async function cmdWait(args: string[]): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const argv = extractGlobalUrl(process.argv.slice(2));
+  const argv = extractGlobalTargetArgs(process.argv.slice(2));
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(`配额感知持久化队列 CLI
@@ -259,7 +325,9 @@ async function main(): Promise<void> {
   cli stats
   cli wait <任务ID> [--timeout-ms <毫秒>]
 
-连接地址: --url <url> 或环境变量 QUEUE_URL（默认 http://127.0.0.1:4100）`);
+连接地址: --url <url> 或环境变量 QUEUE_URL（默认 http://127.0.0.1:4100）
+目标绑定: --queue-id <queueId>（同义 --target-id）或 QUEUE_QUEUE_ID（同义 QUEUE_TARGET_ID），
+          或 --target-file <target.json>（也可用 QUEUE_TARGET_FILE）；身份不符时拒绝一切操作并报“目标不符”。`);
     return;
   }
   switch (cmd) {
@@ -286,4 +354,4 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => fail(String(e instanceof Error ? e.message : e)));
+main().catch((e) => fail(describeFatal(e)));

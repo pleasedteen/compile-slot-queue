@@ -9,6 +9,13 @@ import { loadServerConfig, type ServerConfig } from './config';
 import { StateStore } from './store';
 import { QueueService, HttpError } from './queue';
 import { publicTask } from './queue';
+import {
+  QUEUE_ID_HEADER,
+  QUEUE_ID_REQUEST_HEADER,
+  TARGET_ID_HEADER,
+  TARGET_ID_REQUEST_HEADER,
+  TARGET_MISMATCH_CODE,
+} from './target';
 import type { PublicTask, TaskResult } from './types';
 
 const MAX_BODY_BYTES = 512 * 1024;
@@ -41,11 +48,47 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
   const method = req.method ?? 'GET';
   const { service, config } = api;
 
+  // 所有响应（含 204 与错误）都携带本队列身份，客户端据此识别“地址相同但
+  // 谱系不同”的替换队列。setHeader 在 writeHead 之前调用，错误路径也会带上。
+  res.setHeader(QUEUE_ID_HEADER, service.queueId);
+  res.setHeader(TARGET_ID_HEADER, service.queueId);
+
+  // 目标身份强制校验：绑定了 queueId/targetId 的客户端在每个 /api 请求上带
+  // 身份头；与本队列不符时在任何业务处理（读 body/调度/落盘）之前拒绝，
+  // 因此不会向“复用同一地址和状态路径的新队列”提交任务、领取任务或取控制消息。
+  if (pathname.startsWith('/api/')) {
+    const readReqHeader = (name: string): string | undefined => {
+      const v = req.headers[name.toLowerCase()];
+      return Array.isArray(v) ? v[0] : v;
+    };
+    const boundId =
+      readReqHeader(QUEUE_ID_REQUEST_HEADER) ?? readReqHeader(TARGET_ID_REQUEST_HEADER);
+    if (typeof boundId === 'string' && boundId.trim() !== '' && boundId !== service.queueId) {
+      throw new HttpError(
+        409,
+        TARGET_MISMATCH_CODE,
+        `队列目标不符：请求绑定的队列身份 ${boundId} 与当前队列 ${service.queueId} 不一致；` +
+          `该地址(${config.host}:${config.port})或状态文件(${config.dataFile})可能已被另一个新队列复用，已拒绝本次操作`,
+        {
+          expectedQueueId: boundId,
+          queueId: service.queueId,
+          targetId: service.queueId,
+          dataFile: config.dataFile,
+          host: config.host,
+          port: config.port,
+        },
+      );
+    }
+  }
+
   if (method === 'GET' && (pathname === '/' || pathname === '/api')) {
     sendJson(res, 200, {
       service: 'quota-yield-queue',
       status: 'ok',
       serverTime: Date.now(),
+      queueId: service.queueId,
+      targetId: service.queueId,
+      target: service.targetInfo(),
       config: {
         host: config.host,
         port: config.port,
@@ -72,7 +115,16 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
   }
 
   if (method === 'GET' && pathname === '/health') {
-    sendJson(res, 200, { ok: true, serverTime: Date.now(), pid: process.pid });
+    sendJson(res, 200, {
+      ok: true,
+      serverTime: Date.now(),
+      pid: process.pid,
+      queueId: service.queueId,
+      targetId: service.queueId,
+      queueCreatedAt: service.state.queueCreatedAt,
+      dataFile: config.dataFile,
+      url: `http://${config.host}:${config.port}`,
+    });
     return;
   }
 
@@ -252,6 +304,9 @@ export function main(): void {
   server.listen(config.port, config.host, () => {
     console.log(
       `[server] 队列服务已启动 http://${config.host}:${config.port}`,
+    );
+    console.log(
+      `[server] 队列身份 queueId=${service.queueId}（状态谱系稳定标识；客户端可用 --queue-id 绑定，替换队列将被识别为目标不符）`,
     );
     console.log(
       `[server] 数据文件=${config.dataFile} 总额度=${config.capacity} 租约TTL=${config.leaseTtlMs}ms 续租间隔=${config.heartbeatMs}ms 扫描=${config.reaperIntervalMs}ms`,

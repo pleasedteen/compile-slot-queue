@@ -10,12 +10,16 @@
  *   场景 3  单独重启队列服务：有效租约的编译继续，恢复后提交同一次执行结果；
  *           已完成任务再次重启后结果仍在、不重派，新任务正常；
  *   场景 4  租约 fencing：错误令牌 403、过期租约提交结果 409；CLI 提交/查询/结果。
+ *   场景 5  并发目标隔离与替换/恢复：常用队列(默认 4100)+两个演示并发各跑让行；
+ *           新队列复用同一地址与状态路径(新 queueId)时 CLI/worker 报“目标不符”并
+ *           拒绝提交/领取/取控制；原队列(同 queueId)恢复后同一条 epoch 租约续租交结果。
  *
  * 全程采样 /api/stats，断言 heldQuota 永远不超过 capacity。
- * 预期总耗时 < 45s，全局看门狗 75s；结束打印可读汇总并以退出码表示成败。
+ * 五个场景实测约 54s（要求整套 < 80s，元断言强制），全局看门狗 100s；
+ * 结束打印可读汇总并以退出码表示成败。可用 ONLY_SCENARIO=1..5 单跑某个场景。
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, renameSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -197,6 +201,57 @@ function freePort(): Promise<number> {
   });
 }
 
+/** 优先占用/探测常用默认端口（演示场景要证明“常用队列占着默认端口”）；被占则回退空闲端口 */
+async function preferredPortOrFree(preferred: number): Promise<number> {
+  const ok = await new Promise<boolean>((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.listen(preferred, '127.0.0.1', () => srv.close(() => resolve(true)));
+  });
+  return ok ? preferred : await freePort();
+}
+
+interface CliResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** 以子进程方式运行 CLI（与 npm run demo / README 用法一致），可注入 QUEUE_URL/QUEUE_QUEUE_ID */
+function runCliSync(args: string[], envExtra: Record<string, string>): CliResult {
+  const r = spawnSync(process.execPath, [CLI_JS, ...args], {
+    cwd: ROOT,
+    env: { ...process.env, NODE_NO_WARNINGS: '1', ...envExtra },
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/** 在进程日志中等待关键串出现（用于 worker 报“目标不符/恢复匹配”） */
+async function waitLogContains(p: Proc, needle: string, timeoutMs = 7000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (getLog(p).includes(needle)) return true;
+    if (p.child.exitCode !== null) return getLog(p).includes(needle);
+    await sleep(120);
+  }
+  return getLog(p).includes(needle);
+}
+
+/** 删除某状态文件旁的原子写临时文件（替换队列前清理残留） */
+function removeStateTempFiles(dataFile: string): void {
+  const dir = dataFile.slice(0, dataFile.lastIndexOf('/')) || '.';
+  const base = dataFile.slice(dataFile.lastIndexOf('/') + 1);
+  try {
+    for (const f of readdirSync(dir)) {
+      if (f.startsWith(`${base}.tmp.`)) rmSync(join(dir, f), { force: true });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 // ---------------------------------------------------------------- 环境封装
 
 interface ServerOpts {
@@ -212,6 +267,8 @@ interface ServerOpts {
 class ServerEnv {
   url: string;
   proc: Proc | null = null;
+  /** 最近一次 /health 响应（含 queueId） */
+  healthJson: any = null;
   private readonly args: string[];
 
   constructor(private readonly opts: ServerOpts) {
@@ -227,8 +284,12 @@ class ServerEnv {
     ];
   }
 
+  get queueId(): string | null {
+    return typeof this.healthJson?.queueId === 'string' ? this.healthJson.queueId : null;
+  }
+
   async start(): Promise<void> {
-    this.proc = spawnNode(SERVER_JS, this.args, {}, `server:${this.opts.port}`);
+    this.proc = spawnNode(SERVER_JS, this.args, {}, `server:${this.opts.port}:${this.opts.dataFile.split('/').slice(-2).join('/')}`);
     try {
       await waitFor(
         `server health :${this.opts.port}`,
@@ -237,7 +298,11 @@ class ServerEnv {
             throw new Error(`服务进程已退出 code=${this.proc.child.exitCode}\n${getLog(this.proc).slice(-2000)}`);
           }
           const r = await api(this.url, 'GET', '/health');
-          return r.status === 200 ? true : false;
+          if (r.status === 200) {
+            this.healthJson = r.json;
+            return true;
+          }
+          return false;
         },
         { timeout: 8000, interval: 80 },
       );
@@ -716,6 +781,337 @@ async function scenarioFencingAndCli(root: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- 场景 5
+
+interface YieldDemoIds {
+  A: string;
+  H: string;
+  L: string;
+  M: string;
+  N: string;
+}
+
+/**
+ * 在指定队列上跑一遍压缩版“队首优先 + 两次让行”场景并逐项断言。
+ * 两个演示（D1/D2）并发调用本函数，各自使用独立 env/状态/worker。
+ */
+async function runYieldDemo(label: string, env: ServerEnv, suffix: string): Promise<YieldDemoIds> {
+  const ck = (name: string, cond: boolean, detail?: string) =>
+    check(`并发演示${label}｜${name}`, cond, detail);
+
+  const A = await submitTask(env.url, { name: `${suffix}-A-long`, durationMs: 5000 }, 2);
+  await waitTaskStatus(env.url, A.id, 'running', 6000);
+
+  const H = await submitTask(env.url, { name: `${suffix}-H-head`, durationMs: 900 }, 3);
+  await sleep(250);
+  let h = await getTask(env.url, H.id);
+  ck('队首 H 需 3>剩余2 且暂无后续：排队、yieldCount=0', h.status === 'queued' && h.yieldCount === 0, `status=${h.status} yield=${h.yieldCount}`);
+
+  const L = await submitTask(env.url, { name: `${suffix}-L-small`, durationMs: 1100 }, 1);
+  await waitTaskStatus(env.url, L.id, 'running', 6000);
+  h = await getTask(env.url, H.id);
+  ck('第 1 张让行许可：L(quota1) 先跑，H.yieldCount=1 仍排队', h.yieldCount === 1 && h.status === 'queued', `yield=${h.yieldCount} status=${h.status}`);
+
+  const M = await submitTask(env.url, { name: `${suffix}-M-small`, durationMs: 1100 }, 1);
+  await waitTaskStatus(env.url, M.id, 'running', 6000);
+  h = await getTask(env.url, H.id);
+  ck('第 2 张让行许可（上限）：M 先跑，H.yieldCount=2', h.yieldCount === 2 && h.status === 'queued', `yield=${h.yieldCount}`);
+
+  const st = (await api(env.url, 'GET', '/api/stats')).json;
+  ck('A(2)+L(1)+M(1) 恰好占用 4/4', st.heldQuota === 4, `held=${st.heldQuota}`);
+
+  const N = await submitTask(env.url, { name: `${suffix}-N-late`, durationMs: 400 }, 2);
+  await sleep(1000);
+  const n = await getTask(env.url, N.id);
+  h = await getTask(env.url, H.id);
+  ck('让行许可用尽：N 即便放得进剩余额度也不得绕过 H', n.status === 'queued', `N status=${n.status}`);
+  ck('H 不会发出第三次许可，yieldCount 仍为 2', h.status === 'queued' && h.yieldCount === 2);
+
+  const [aD, hD, lD, mD, nD] = await Promise.all([
+    waitTaskStatus(env.url, A.id, 'succeeded', 16_000),
+    waitTaskStatus(env.url, H.id, 'succeeded', 12_000),
+    waitTaskStatus(env.url, L.id, 'succeeded', 12_000),
+    waitTaskStatus(env.url, M.id, 'succeeded', 12_000),
+    waitTaskStatus(env.url, N.id, 'succeeded', 12_000),
+  ]);
+  ck('让行场景 5 个任务全部成功（兑现顺序 A→L/M 让行→H→N）', [aD, hD, lD, mD, nD].every((t) => t.status === 'succeeded'),
+    [aD, hD, lD, mD, nD].map((t) => `${t.id}:${t.status}`).join(','));
+  ck('队首 H 只执行一次、结果来自 epoch1', hD.leases.length === 1 && hD.result?.attempt === 1, `leases=${hD.leases.length} attempt=${hD.result?.attempt}`);
+
+  return { A: A.id, H: H.id, L: L.id, M: M.id, N: N.id };
+}
+
+async function scenarioConcurrentTargetsAndReplacement(root: string): Promise<void> {
+  section('场景 5/5  常用队列(默认端口)+两个演示并发：独立端口/状态/身份；新队列复用地址与状态路径→目标不符拒绝；原队列恢复沿用原租约');
+  const dir = join(root, 's5-concurrent');
+  const commonDir = join(dir, 'common');
+  const d1Dir = join(dir, 'demo1');
+  const d2Dir = join(dir, 'demo2');
+  mkdirSync(commonDir, { recursive: true });
+  mkdirSync(d1Dir, { recursive: true });
+  mkdirSync(d2Dir, { recursive: true });
+  const commonFile = join(commonDir, 'queue-state.json');
+  const d1File = join(d1Dir, 'state.json');
+  const d2File = join(d2Dir, 'state.json');
+
+  const commonPort = await preferredPortOrFree(4100);
+  const p1 = await freePort();
+  const p2 = await freePort();
+
+  // 常用队列：模拟用户长期占着默认端口 4100 的常用队列（状态在临时目录，不碰仓库 data/）
+  const commonEnv = new ServerEnv({ port: commonPort, dataFile: commonFile, capacity: 4, ttl: 12_000, heartbeat: 2000, reaper: 200 });
+  // 演示 D1：本场景同时承担“替换→恢复”主角；TTL 给足替换窗口，保证原租约不过期
+  const d1 = new ServerEnv({ port: p1, dataFile: d1File, capacity: 4, ttl: 30_000, heartbeat: 1000, reaper: 150 });
+  // 演示 D2：全程不被替换，用于证明并发/清理互不影响
+  const d2 = new ServerEnv({ port: p2, dataFile: d2File, capacity: 4, ttl: 12_000, heartbeat: 1000, reaper: 150 });
+
+  let commonWorker: Proc | null = null;
+  let d1Workers: Proc[] = [];
+  let d2Workers: Proc[] = [];
+  let q2: ServerEnv | null = null;
+
+  try {
+    // ---- 1) 三个队列并发启动 ----
+    await Promise.all([commonEnv.start(), d1.start(), d2.start()]);
+    check('常用队列绑定默认端口 4100（环境被占时回退空闲端口并仍验证并发）', commonPort === 4100, `commonPort=${commonPort}`);
+    check('三个队列同时运行且 URL 互不相同', new Set([commonEnv.url, d1.url, d2.url]).size === 3,
+      `${commonEnv.url} / ${d1.url} / ${d2.url}`);
+    const qc = commonEnv.queueId as string;
+    const q1 = d1.queueId as string;
+    const q2id = d2.queueId as string;
+    check('三个队列的 /health 都返回稳定 queueId 且两两不同',
+      !!qc && !!q1 && !!q2id && new Set([qc, q1, q2id]).size === 3, `${qc ?? '-'} | ${q1 ?? '-'} | ${q2id ?? '-'}`);
+    const healthRes = await fetch(`${d1.url}/health`);
+    check('每个响应都带 X-Queue-Id 身份头（D1）', healthRes.headers.get('x-queue-id') === q1);
+    const healthBody = (await healthRes.json()) as any;
+    check('/health 同时返回 targetId 别名且与 queueId 同值、响应带 X-Target-Id 头',
+      healthBody.targetId === q1 && healthRes.headers.get('x-target-id') === q1);
+    const aliasOk = await fetch(`${d1.url}/api/stats`, { headers: { 'X-Target-Id': q1 } });
+    check('X-Target-Id 别名绑定与 queueId 等价：正确身份请求放行（200）', aliasOk.status === 200, `status=${aliasOk.status}`);
+    const aliasBad = await fetch(`${d1.url}/api/stats`, { headers: { 'X-Target-Id': 'q_foreign-alias' } });
+    const aliasBadJson = (await aliasBad.json().catch(() => null)) as any;
+    check('错误的 X-Target-Id 别名同样在业务处理前被 409 TARGET_MISMATCH 拒绝',
+      aliasBad.status === 409 && aliasBadJson?.error?.code === 'TARGET_MISMATCH', `status=${aliasBad.status} body=${JSON.stringify(aliasBadJson).slice(0, 160)}`);
+
+    // worker 全部以显式绑定 queueId 启动（与 demo.sh 的编排方式一致）
+    commonWorker = await startWorker(commonEnv, 's5-common-w', ['--queue-id', qc]);
+    d1Workers = await Promise.all([
+      startWorker(d1, 's5-d1-w1', ['--queue-id', q1, '--verbose']),
+      startWorker(d1, 's5-d1-w2', ['--queue-id', q1]),
+      startWorker(d1, 's5-d1-w3', ['--queue-id', q1]),
+    ]);
+    d2Workers = await Promise.all([
+      startWorker(d2, 's5-d2-w1', ['--queue-id', q2id]),
+      startWorker(d2, 's5-d2-w2', ['--queue-id', q2id]),
+      startWorker(d2, 's5-d2-w3', ['--queue-id', q2id]),
+    ]);
+    check('7 个独立 worker（常用 1 + 两个演示各 3）全部注册到各自队列',
+      (await api(commonEnv.url, 'GET', '/api/stats')).json.workers.length === 1 &&
+      (await api(d1.url, 'GET', '/api/stats')).json.workers.length === 3 &&
+      (await api(d2.url, 'GET', '/api/stats')).json.workers.length === 3);
+
+    // 常用队列自己的标记任务（与两个演示并行跑）
+    const commonMarker = submitTask(commonEnv.url, { name: 'common-marker', durationMs: 300 }, 1)
+      .then((t) => waitTaskStatus(commonEnv.url, t.id, 'succeeded', 8000));
+
+    // ---- 2) 两个演示并发各跑一遍让行场景 ----
+    const [ids1, ids2] = await Promise.all([
+      runYieldDemo('D1', d1, 'd1'),
+      runYieldDemo('D2', d2, 'd2'),
+    ]);
+    check('两个演示各自的任务序号都从 T1 开始（状态彼此独立，没有串号）', ids1.A === 'T1' && ids2.A === 'T1', `D1=${ids1.A} D2=${ids2.A}`);
+    const cDone = await commonMarker;
+    check('常用队列在并发期间独立完成 common-marker', cDone.status === 'succeeded' && /common-marker/.test(String(cDone.result?.output ?? '')),
+      JSON.stringify(cDone.result).slice(0, 160));
+
+    // ---- 3) 各用各的状态：磁盘文件与 API 双重隔离 ----
+    const cState = JSON.parse(readFileSync(commonFile, 'utf8'));
+    const s1 = JSON.parse(readFileSync(d1File, 'utf8'));
+    const s2 = JSON.parse(readFileSync(d2File, 'utf8'));
+    check('三份状态文件各自持久化且 queueId 与健康身份一致', cState.queueId === qc && s1.queueId === q1 && s2.queueId === q2id);
+    const namesOf = (st: any): string[] =>
+      Object.values(st.tasks).map((t: any) => String(t.input?.name ?? '')) as string[];
+    const nC: string[] = namesOf(cState);
+    const n1: string[] = namesOf(s1);
+    const n2: string[] = namesOf(s2);
+    check('常用队列状态文件只含 common-marker（没有演示任务）', nC.length === 1 && nC[0] === 'common-marker', JSON.stringify(nC));
+    check('D1 状态文件只含 d1-* 的 5 个演示任务', n1.length === 5 && n1.every((n) => n.startsWith('d1-')), JSON.stringify(n1));
+    check('D2 状态文件只含 d2-* 的 5 个演示任务', n2.length === 5 && n2.every((n) => n.startsWith('d2-')), JSON.stringify(n2));
+    const apiNames1: string[] = (await api(d1.url, 'GET', '/api/tasks')).json.tasks.map((t: any) => String(t.input?.name ?? ''));
+    const apiNames2: string[] = (await api(d2.url, 'GET', '/api/tasks')).json.tasks.map((t: any) => String(t.input?.name ?? ''));
+    check('D1/D2 的 API 互相看不到对方任务，也看不到常用队列任务',
+      apiNames1.every((n) => n.startsWith('d1-')) && apiNames2.every((n) => n.startsWith('d2-')) &&
+      apiNames1.includes('d1-N-late') && apiNames2.includes('d2-N-late'),
+      `D1=[${apiNames1.join(',')}] D2=[${apiNames2.join(',')}]`);
+
+    // ---- 4) 替换：新队列复用 D1 的原地址 + 原状态文件路径（全新身份） ----
+    step('D1 提交恢复长编译 R（绑定 q1 的 CLI 正向路径），建立“原执行+原租约”');
+    const cliEnvD1 = { ...process.env, QUEUE_URL: d1.url, QUEUE_QUEUE_ID: q1, NODE_NO_WARNINGS: '1' };
+    const rSubmit = runCliSync(
+      ['submit', '--quota', '2', '--input', JSON.stringify({ name: 'd1-recovery-long', durationMs: 15_000 }), '--json'],
+      cliEnvD1,
+    );
+    check('绑定正确 queueId 的演示 CLI submit 成功（正向绑定不影响正常使用）', rSubmit.status === 0, rSubmit.stderr?.slice(-300) ?? `exit=${rSubmit.status}`);
+    let R = '';
+    try {
+      R = (JSON.parse(rSubmit.stdout) as any).id as string;
+    } catch {
+      /* 断言会失败 */
+    }
+    check('CLI 提交的恢复任务 id 为 T6（D1 已有 T1..T5）', R === 'T6', `stdout=${rSubmit.stdout.slice(0, 200)}`);
+    await waitTaskStatus(d1.url, R, 'running', 6000);
+    await waitFor(
+      'R 的原租约至少续租 2 次',
+      async () => {
+        const t = await getTask(d1.url, R);
+        return (t.leases[0]?.renewCount ?? 0) >= 2 ? t : false;
+      },
+      { timeout: 7000, interval: 100 },
+    );
+    let rTask = await getTask(d1.url, R);
+    const leaseId1 = rTask.leases[0].id as string;
+    const rcBefore = rTask.leases[0].renewCount as number;
+    const rWorkerId = rTask.leases[0].workerId as string;
+    const rWorkerProc = d1Workers.find((p) => p.name === `worker:${rWorkerId}`) ?? d1Workers[0];
+    check('R 由已启动的 D1 worker 以 epoch1 原租约执行', rTask.leases[0].epoch === 1 && !!leaseId1 && !!rWorkerId,
+      `lease=${leaseId1} worker=${rWorkerId} renew=${rcBefore}`);
+
+    step('停止原 D1 队列 Q1，保留原状态文件（含 R 原租约）；在同一端口、同一路径启动全新“新队列” Q2');
+    await d1.stop();
+    await sleep(150);
+    const origBackup = `${d1File}.orig-q1`;
+    renameSync(d1File, origBackup); // 原谱系现场保留，恢复时还原
+    removeStateTempFiles(d1File);
+    q2 = new ServerEnv({ port: p1, dataFile: d1File, capacity: 4, ttl: 600, heartbeat: 200, reaper: 100, killGrace: 300 });
+    await q2.start();
+    const q2env: ServerEnv = q2;
+    const q2new = q2env.queueId as string;
+    check('新队列确实复用了原地址与原状态文件路径，但 queueId 是全新身份',
+      q2new !== q1 && q2env.url === d1.url && readFileSync(d1File, 'utf8').includes(q2new),
+      `q1=${q1} q2=${q2new} port=${p1} file=${d1File}`);
+    const q2HealthHeader = await fetch(`${q2env.url}/health`);
+    check('Q2 的 X-Queue-Id 头暴露的是新身份', q2HealthHeader.headers.get('x-queue-id') === q2new);
+
+    step('替换中：演示 CLI 用旧绑定 q1 提交/查询 -> 必须报“目标不符”并拒绝');
+    const badSubmit = runCliSync(
+      ['submit', '--quota', '1', '--input', JSON.stringify({ name: 'cli-wrong-target' }), '--json'],
+      cliEnvD1,
+    );
+    const badOut = `${badSubmit.stdout}\n${badSubmit.stderr}`;
+    check('CLI 提交被拒：退出码非 0 且输出含“目标不符”与 TARGET_MISMATCH',
+      badSubmit.status !== 0 && /目标不符/.test(badOut) && /TARGET_MISMATCH/.test(badOut),
+      `status=${badSubmit.status} output=${badOut.replace(/\s+/g, ' ').slice(-420)}`);
+    const q2TasksAfterCli = (await api(q2env.url, 'GET', '/api/tasks')).json.tasks as any[];
+    check('被拒提交没有在新队列落地（服务端在业务处理前以 409 拒绝）', q2TasksAfterCli.length === 0,
+      `Q2 tasks=${q2TasksAfterCli.map((t) => t.id).join(',')}`);
+    const badStats = runCliSync(['stats'], cliEnvD1);
+    check('CLI 的 stats 等只读命令同样报目标不符（不会把 Q2 数据当 D1）',
+      badStats.status !== 0 && /目标不符/.test(`${badStats.stdout}\n${badStats.stderr}`));
+
+    step('替换中：3 个已启动的 D1 worker 都必须报目标不符，并停止领取/取控制');
+    for (const w of d1Workers) {
+      const okLog = await waitLogContains(w, '目标不符', 7000);
+      check(`worker ${w.name} 日志明确报“目标不符”（期望 ${q1} / 实际 ${q2new}）`, okLog && getLog(w).includes(q2new),
+        `log tail=${getLog(w).slice(-260).replace(/\s+/g, ' ')}`);
+    }
+
+    step('证据 1/2：向 Q2 投探针任务，D1 worker 不得从新队列领取');
+    const probe = await submitTask(q2env.url, { name: 'q2-probe', durationMs: 200 }, 1);
+    await sleep(1600);
+    const probeT = await getTask(q2env.url, probe.id);
+    check('Q2 探针任务持续排队（D1 worker 已拒绝 claim）', probeT.status === 'queued', `probe=${probeT.status}`);
+    const q2StatsNow = (await api(q2env.url, 'GET', '/api/stats')).json;
+    check('Q2 worker 注册表中没有任何 s5-d1-*（claim 未被接受/未注册）',
+      !q2StatsNow.workers.some((w: any) => String(w.id).startsWith('s5-d1-')),
+      JSON.stringify(q2StatsNow.workers.map((w: any) => w.id)));
+
+    step('证据 2/2：在 Q2 给 s5-d1-w1 种一条 cancel-lease 控制，真实 worker 不得取走');
+    const plantClaim = await api(q2env.url, 'POST', '/api/claim', { workerId: 's5-d1-w1', concurrency: 1 });
+    check('harness 以 s5-d1-w1 身份在 Q2 领走探针（用于把控制消息寻址到真实 worker id）',
+      plantClaim.status === 200 && plantClaim.json?.task?.id === probe.id, `status=${plantClaim.status}`);
+    const plantLeaseId = plantClaim.json.lease.id as string;
+    await waitFor(
+      'Q2 短 TTL reaper 将种植租约标记 expired 并下发 cancel 控制',
+      async () => {
+        const t = await getTask(q2env.url, probe.id);
+        const l = (t.leases ?? []).find((x: any) => x.id === plantLeaseId);
+        return l?.status === 'expired' ? true : false;
+      },
+      { timeout: 6000, interval: 80 },
+    );
+    // 第一次以该 worker 身份拉控制的是测试 harness：若真实 D1 worker 已取走，这里会是空数组
+    const ctlResp = await api(q2env.url, 'GET', '/api/workers/s5-d1-w1/controls');
+    const msgs = (ctlResp.json?.controls ?? []) as any[];
+    check('Q2 中寻址 s5-d1-w1 的 cancel 控制仍未被取走（真实 worker 拒绝 poll controls）',
+      msgs.length === 1 && msgs[0].type === 'cancel-lease' && msgs[0].leaseId === plantLeaseId,
+      JSON.stringify(msgs));
+
+    // ---- 5) 恢复：撤掉 Q2，还原原状态文件，重启原 Q1（同一 queueId、同一租约） ----
+    step('新队列退场：停止 Q2、还原 Q1 原状态文件并重启原队列');
+    await q2.stop();
+    q2 = null;
+    await sleep(150);
+    rmSync(d1File, { force: true }); // Q2 全新谱系的状态
+    removeStateTempFiles(d1File);
+    renameSync(origBackup, d1File); // 原谱系（含 R 的 epoch1 租约）归位
+    await d1.start();
+    check('原队列恢复后 queueId 仍是 q1（同一状态谱系，不是新队列）', d1.queueId === q1, `now=${d1.queueId} expected=${q1}`);
+
+    step('等待 R 的原编译（15s）在原租约上续租并提交结果');
+    const rDone = await waitTaskStatus(d1.url, R, 'succeeded', 22_000);
+    check('R 最终成功，且只有 1 条租约、id 与替换前完全相同、epoch=1、结果 attempt=1',
+      rDone.status === 'succeeded' &&
+        rDone.leases.length === 1 &&
+        rDone.leases[0].id === leaseId1 &&
+        rDone.leases[0].epoch === 1 &&
+        rDone.leases[0].status === 'completed' &&
+        rDone.result?.attempt === 1 &&
+        /d1-recovery-long/.test(String(rDone.result?.output ?? '')),
+      JSON.stringify({
+        status: rDone.status,
+        leases: rDone.leases.map((l: any) => ({ id: l.id, epoch: l.epoch, status: l.status, renew: l.renewCount })),
+        output: String(rDone.result?.output ?? '').slice(0, 120),
+      }));
+    const rcAfter = rDone.leases[0].renewCount as number;
+    check('原租约在替换窗口后继续续租：renewCount 大于替换前快照', rcAfter > rcBefore, `before=${rcBefore} after=${rcAfter}`);
+
+    const rLog = getLog(rWorkerProc);
+    check('R 所属 worker 日志出现“目标恢复匹配”，且沿用同一租约完成上报', rLog.includes('目标恢复匹配') && rLog.includes(`结果已接受 task=${R}`),
+      rLog.slice(-500).replace(/\s+/g, ' '));
+    check('目标不符流程没有杀掉 R 的原编译子进程（无针对 R 的结束/ abort 记录）',
+      !rLog.includes(`结束执行 task=${R}`) && !rLog.includes(`lease-fence-TARGET_MISMATCH`),
+      '若出现结束执行说明防护把目标不符误判成租约失效');
+
+    // ---- 6) 启动/清理互不影响：单独清掉 D1 后，常用队列与 D2 照常服务 ----
+    step('只清理 D1 的 worker 与队列；验证常用队列和 D2 不受影响');
+    for (const w of d1Workers) await stopProc(w);
+    d1Workers = [];
+    await d1.stop();
+    const cHealth = await api(commonEnv.url, 'GET', '/health');
+    const d2Health = await api(d2.url, 'GET', '/health');
+    check('D1 清理后常用队列仍健康且身份不变', cHealth.status === 200 && cHealth.json?.queueId === qc);
+    check('D1 清理后演示 D2 仍健康且身份不变', d2Health.status === 200 && d2Health.json?.queueId === q2id);
+
+    const u2 = await submitTask(d2.url, { name: 'd2-after-d1-cleanup', durationMs: 300 }, 1);
+    const u2Done = await waitTaskStatus(d2.url, u2.id, 'succeeded', 8000);
+    check('D2 在 D1 被清理后仍能提交并完成任务（清理隔离）', u2Done.status === 'succeeded' && /d2-after-d1-cleanup/.test(String(u2Done.result?.output ?? '')));
+    const uc = await submitTask(commonEnv.url, { name: 'common-after-cleanup', durationMs: 300 }, 1);
+    const ucDone = await waitTaskStatus(commonEnv.url, uc.id, 'succeeded', 8000);
+    check('常用队列在 D1 被清理后仍能提交并完成任务（启动/清理互不影响）', ucDone.status === 'succeeded');
+  } catch (e) {
+    check('场景 5 执行无异常', false, errText(e).split('\n').slice(0, 5).join(' | '));
+    dumpLogs('场景5', [commonEnv.proc, d1.proc, d2.proc, q2?.proc, commonWorker, ...d1Workers, ...d2Workers].filter(Boolean) as Proc[]);
+  } finally {
+    if (q2) await q2.stop();
+    for (const w of d1Workers) await stopProc(w);
+    for (const w of d2Workers) await stopProc(w);
+    if (commonWorker) await stopProc(commonWorker);
+    await d1.stop();
+    await d2.stop();
+    await commonEnv.stop();
+  }
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main(): Promise<void> {
@@ -725,16 +1121,18 @@ async function main(): Promise<void> {
   console.log(`服务端: ${SERVER_JS}`);
 
   const watchdog = setTimeout(() => {
-    console.error('\n[WATCHDOG] 整套测试超过 75s，强制退出');
+    console.error('\n[WATCHDOG] 整套测试超过 100s，强制退出');
     for (const p of ALL_PROCS) killGroup(p, 'SIGKILL');
     process.exit(3);
-  }, 75_000);
+  }, 100_000);
 
   try {
-    await scenarioYieldAndRestart(tempRoot);
-    await scenarioTakeover(tempRoot);
-    await scenarioRestartActiveLease(tempRoot);
-    await scenarioFencingAndCli(tempRoot);
+    const only = process.env.ONLY_SCENARIO;
+    if (!only || only === '1') await scenarioYieldAndRestart(tempRoot);
+    if (!only || only === '2') await scenarioTakeover(tempRoot);
+    if (!only || only === '3') await scenarioRestartActiveLease(tempRoot);
+    if (!only || only === '4') await scenarioFencingAndCli(tempRoot);
+    if (!only || only === '5') await scenarioConcurrentTargetsAndReplacement(tempRoot);
   } catch (e) {
     check('测试主流程无未捕获异常', false, errText(e));
   } finally {
