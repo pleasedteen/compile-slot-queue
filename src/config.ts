@@ -14,6 +14,12 @@ export interface ServerConfig {
   reaperIntervalMs: number;
   /** 工作进程结束卡住子进程时 SIGTERM -> SIGKILL 的宽限（毫秒） */
   killGraceMs: number;
+  /**
+   * claim / controls 长轮询在服务端的最大挂起时长（毫秒）。
+   * 空队列时 worker 的请求挂起在此上限内，状态变化由事件立即唤醒，
+   * 不再按 poll-ms 反复短轮询。
+   */
+  longPollMs: number;
 }
 
 function intFromEnvOrArg(
@@ -66,6 +72,7 @@ export function loadServerConfig(argv: string[] = process.argv): ServerConfig {
       250,
     ),
     killGraceMs: intFromEnvOrArg(args, '--kill-grace-ms', 'QUEUE_KILL_GRACE_MS', 800),
+    longPollMs: intFromEnvOrArg(args, '--long-poll-ms', 'QUEUE_LONG_POLL_MS', 25_000),
   };
   if (cfg.heartbeatMs >= cfg.leaseTtlMs) {
     throw new Error('heartbeat-ms 必须小于 lease-ttl-ms，否则租约来不及续租');
@@ -78,8 +85,11 @@ export interface WorkerConfig {
   serverUrl: string;
   workerId: string;
   concurrency: number;
+  /** 短轮询退避/槽位检查间隔（毫秒）；长轮询挂起期间不再按此节奏发请求 */
   pollMs: number;
   killGraceMs: number;
+  /** claim/controls 长轮询期望挂起时长（毫秒），服务端会按自身上限钳制 */
+  longPollMs: number;
   verbose: boolean;
 }
 
@@ -113,6 +123,7 @@ export function loadWorkerConfig(argv: string[] = process.argv): WorkerConfig {
     concurrency: getInt('--concurrency', 'QUEUE_WORKER_CONCURRENCY', 1),
     pollMs: getInt('--poll-ms', 'QUEUE_POLL_MS', 200),
     killGraceMs: getInt('--kill-grace-ms', 'QUEUE_KILL_GRACE_MS', 800),
+    longPollMs: getInt('--long-poll-ms', 'QUEUE_WORKER_LONG_POLL_MS', 25_000),
     verbose: args.includes('--verbose') || process.env.QUEUE_WORKER_VERBOSE === '1',
   };
 }

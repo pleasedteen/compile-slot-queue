@@ -2,7 +2,9 @@
  * 独立工作进程。
  *
  * 职责：
- *  - 轮询队列服务 /api/claim 领活（拉取式，多个 worker 天然竞争同一队列）；
+ *  - 通过两条独立的**长轮询**循环领活与取控制消息：POST /api/claim 与
+ *    GET /api/workers/:id/controls 均带 waitMs，空队列时请求在服务端挂起，
+ *    状态变化由事件立即唤醒——8 个空闲 worker 等待 10s 也只产生约 16 个 HTTP 请求；
  *  - 每个任务用子进程运行 dist/src/mock-compile.js（真实进程，可被信号结束）；
  *  - 按服务端建议间隔续租；网络不通（如队列服务重启）时只重试、不杀任务，
  *    只有收到 409/403/404（租约失效/被 fencing）才停止执行；
@@ -70,10 +72,15 @@ async function main(): Promise<void> {
   const log = (msg: string) => console.log(`[worker ${cfg.workerId}] ${msg}`);
   const active = new Map<string, Execution>();
   let stopping = false;
-  let tickBusy = false;
+
+  // 长轮询：请求挂起在服务端，状态变化由事件立即唤醒；挂起上限略小于服务端钳制值，
+  // fetch 超时再留出网络余量，避免客户端先于服务端放弃。
+  const longPollMs = Math.max(1000, cfg.longPollMs);
+  const longPollTimeoutMs = longPollMs + 10_000;
+  const reconnectDelayMs = Math.max(100, Math.min(cfg.pollMs, 500));
 
   log(
-    `启动 server=${cfg.serverUrl} concurrency=${cfg.concurrency} poll=${cfg.pollMs}ms killGrace=${cfg.killGraceMs}ms mock=${MOCK_SCRIPT}`,
+    `启动 server=${cfg.serverUrl} concurrency=${cfg.concurrency} poll=${cfg.pollMs}ms longPoll=${longPollMs}ms killGrace=${cfg.killGraceMs}ms mock=${MOCK_SCRIPT}`,
   );
 
   async function httpCall(
@@ -348,57 +355,103 @@ async function main(): Promise<void> {
     }
   }
 
-  async function pumpControls(): Promise<void> {
-    let r;
-    try {
-      r = await httpCall('GET', `/api/workers/${encodeURIComponent(cfg.workerId)}/controls`);
-    } catch (e) {
-      return; // 服务不可达时静默，续租/claim 路径会记录
-    }
-    const msgs: Array<{ type: string; leaseId: string; reason: string }> = r.json?.controls ?? [];
+  function handleControlMessages(msgs: Array<{ type: string; leaseId: string; reason: string }>): void {
     for (const msg of msgs) {
       if (msg.type !== 'cancel-lease') continue;
       const ex = active.get(msg.leaseId);
       if (ex) {
         log(`收到服务端取消控制 lease=${msg.leaseId} reason=${msg.reason}`);
         abortExecution(ex, `control:${msg.reason}`);
+      } else {
+        // 控制消息可能指向已结束的执行（例如结束确认与取消竞态）：忽略即可
+        if (cfg.verbose) log(`控制消息 ${msg.type} lease=${msg.leaseId} 无对应在跑执行，忽略`);
       }
     }
   }
 
-  async function claimOnce(): Promise<void> {
-    let r;
-    try {
-      r = await httpCall('POST', '/api/claim', { workerId: cfg.workerId, concurrency: cfg.concurrency });
-    } catch (e) {
-      if (!stopping) log(`领取任务失败（${errText(e)}），将重试`);
-      return;
+  /**
+   * 控制通道长轮询循环：始终保持一个挂起的 GET controls 请求；
+   * 服务端在有 cancel-lease 时立即返回，超时（空）则立刻重挂。
+   * 与 claim 循环相互独立，因此任务执行期间控制消息仍能实时送达。
+   */
+  async function controlsLoop(): Promise<void> {
+    let netErrors = 0;
+    while (!stopping) {
+      let r: { status: number; json: any };
+      try {
+        r = await httpCall(
+          'GET',
+          `/api/workers/${encodeURIComponent(cfg.workerId)}/controls?waitMs=${longPollMs}`,
+          undefined,
+          longPollTimeoutMs,
+        );
+        netErrors = 0;
+      } catch (e) {
+        if (stopping) return;
+        netErrors += 1;
+        if (netErrors === 1 || netErrors % 10 === 0) {
+          log(`控制长轮询失败（${errText(e)}），${reconnectDelayMs}ms 后重连（不影响在跑任务续租）`);
+        }
+        await sleep(reconnectDelayMs);
+        continue;
+      }
+      if (stopping) return;
+      const msgs: Array<{ type: string; leaseId: string; reason: string }> = r.json?.controls ?? [];
+      if (msgs.length > 0) {
+        handleControlMessages(msgs);
+      }
+      // 200 空数组 = 长轮询超时；立即发起下一次长轮询
     }
-    if (r.status === 204) return;
-    if (r.status !== 200) {
-      log(`claim 异常 status=${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
-      return;
-    }
-    startExecution(r.json as ClaimResponse);
   }
 
-  async function tick(): Promise<void> {
-    if (stopping || tickBusy) return;
-    tickBusy = true;
-    try {
-      await pumpControls();
-      if (active.size < cfg.concurrency) await claimOnce();
-    } catch (e) {
-      log(`tick 异常: ${errText(e)}`);
-    } finally {
-      tickBusy = false;
+  /**
+   * 拉活长轮询循环：有空闲槽时保持一个挂起的 POST /api/claim（带 waitMs）；
+   * 服务端在新任务可派/额度释放时事件唤醒并直接返回任务，空挂起到期返回 204 后重挂。
+   * 槽位已满时本地等待（不发请求），等执行结束从 active 移除后再领。
+   */
+  async function claimLoop(): Promise<void> {
+    let netErrors = 0;
+    while (!stopping) {
+      if (active.size >= cfg.concurrency) {
+        await sleep(Math.max(50, Math.min(cfg.pollMs, 200)));
+        continue;
+      }
+      let r: { status: number; json: any };
+      try {
+        r = await httpCall(
+          'POST',
+          '/api/claim',
+          { workerId: cfg.workerId, concurrency: cfg.concurrency, waitMs: longPollMs },
+          longPollTimeoutMs,
+        );
+        netErrors = 0;
+      } catch (e) {
+        if (stopping) return;
+        netErrors += 1;
+        if (netErrors === 1 || netErrors % 10 === 0) {
+          log(`领取长轮询失败（${errText(e)}），${reconnectDelayMs}ms 后重连`);
+        }
+        await sleep(reconnectDelayMs);
+        continue;
+      }
+      if (stopping) return;
+      if (r.status === 204) {
+        continue; // 长轮询超时仍无活：立即重新挂起
+      }
+      if (r.status !== 200) {
+        log(`claim 异常 status=${r.status} ${JSON.stringify(r.json).slice(0, 200)}，${cfg.pollMs}ms 后重试`);
+        await sleep(cfg.pollMs);
+        continue;
+      }
+      startExecution(r.json as ClaimResponse);
+      // 领取后立即进入下一轮：若槽位已满则在循环顶部本地等待
     }
   }
 
-  // 主轮询定时器必须保持 ref：worker 是常驻守护进程，空闲时也要持续拉活；
+  // 两条独立的常驻长轮询循环（各自的在途请求/定时器保持进程存活）；
   // 只有收到 SIGTERM/SIGINT 时才在 shutdown() 中退出。
-  const timer = setInterval(() => void tick(), cfg.pollMs);
-  void tick();
+  void controlsLoop();
+  void claimLoop();
 
   const shutdown = (sig: string) => {
     if (stopping) return;
@@ -406,6 +459,7 @@ async function main(): Promise<void> {
     log(`收到 ${sig}，终止 ${active.size} 个在跑子进程并退出`);
     for (const ex of active.values()) {
       if (ex.renewTimer) clearInterval(ex.renewTimer);
+      if (ex.killGraceTimer) clearTimeout(ex.killGraceTimer);
       try {
         ex.child.kill('SIGKILL');
       } catch {

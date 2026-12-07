@@ -7,11 +7,13 @@
 - 调度严格保证：**有空闲 worker 且额度够 → 先派队首**；队首放不下时，才允许放得进剩余额度的后续任务先跑（让行）；
 - 同一任务在队首等待期间**最多发出 2 次让行许可**，之后空出的额度一律留给队首；
 - 队列状态持久化到**本地 JSON 文件（原子替换 + fsync）**，服务重启后排队顺序、已用让行次数、租约历史全部接着算；
+- **长轮询 + 事件唤醒**：worker 的 `POST /api/claim` 与 `GET /api/workers/:id/controls` 都支持 `waitMs`，空队列时请求在服务端挂起，提交任务/释放额度/产生取消控制时由内存事件立即唤醒——8 个空闲 worker 等待 10s，worker 侧 HTTP 请求与服务端选任务次数合计都恰好 16 次（每 worker 两条长轮询各 1 次），新任务/额度释放后通常十几毫秒内进入 running（要求 ≤500ms）；
+- 任务可派前已断开的长轮询**不产生租约、不占额度、不消耗让行次数**；服务端通过 `GET /api/metrics`（也含在 `/api/stats` 的 `metrics` 字段）暴露请求/选任务/挂起/断连计数，供开销断言与运维观测；
 - worker 可续租；租约超时后任务可由其他进程**接手重跑**；结果只接受**仍有效的当次租约令牌**（fencing）；
 - 配额记账把“已超时但旧执行尚未确认结束”的额度仍计入占用，**确认旧执行真正结束后才回收额度**，任意时刻在跑任务额度之和不超过上限；
 - 单独重启队列服务时，租约仍有效的执行不受影响，服务恢复后可继续提交结果；已确认完成的任务重启后仍可查、不会重复派发；
 - 内置**本地模拟编译任务**（可模拟正常编译、失败、卡死且忽略 SIGTERM、按执行纪元切换行为）；
-- 一条命令运行的集成测试约 **30 秒、54 项断言全部通过**，覆盖额度让行、超时接手、队列服务重启与租约 fencing。
+- 一条命令运行的集成测试约 **48 秒、77 项断言全部通过**，覆盖额度让行、超时接手、队列服务重启与租约 fencing，以及 8 空闲 worker 10s 请求/选任务 ≤16、500ms 唤醒与断连等待无副作用。
 
 ---
 
@@ -23,12 +25,14 @@
 ├── tsconfig.json
 ├── README.md
 ├── src/
-│   ├── types.ts            # 领域模型：Task / Lease / Control / Stats 与常量 MAX_YIELDS_PER_HEAD=2
-│   ├── config.ts           # 服务端/worker 配置（CLI 参数 + QUEUE_* 环境变量）
+│   ├── types.ts            # 领域模型：Task / Lease / Control / Stats / Metrics 与常量 MAX_YIELDS_PER_HEAD=2
+│   ├── config.ts           # 服务端/worker 配置（CLI 参数 + QUEUE_* 环境变量，含 long-poll-ms）
 │   ├── store.ts            # 本地文件持久化（临时文件 + fsync + rename 原子落盘）
-│   ├── queue.ts            # 核心：调度/让行算法、租约、fencing、配额记账、reaper
+│   ├── queue.ts            # 核心：调度/让行算法、租约、fencing、配额记账、reaper、变更事件与计数
+│   ├── long-poll.ts        # 长轮询等待表：挂起/事件唤醒/超时/断连清理
+│   ├── metrics.ts          # 纯内存计数：HTTP 路由、选任务次数、长轮询与断连指标（/api/metrics）
 │   ├── server.ts           # HTTP API 服务 + 超时扫描定时器 + 优雅退出
-│   ├── worker.ts           # 独立工作进程：拉活、续租、控制通道、子进程监管、结果上报
+│   ├── worker.ts           # 独立工作进程：长轮询领活/控制、续租、子进程监管、结果上报
 │   ├── mock-compile.ts     # 本地模拟编译任务（worker 的子进程）
 │   ├── cli.ts              # 提交/状态/结果/列表/统计/等待 命令行客户端
 │   └── util.ts
@@ -80,8 +84,9 @@ node dist/src/server.js \
   --capacity 4 \          # 总额度（整数）
   --lease-ttl-ms 10000 \  # 租约有效期
   --heartbeat-ms 3000 \   # 建议 worker 续租间隔（必须 < TTL，默认 TTL/3）
-  --reaper-interval-ms 250
-# 也可用 QUEUE_PORT / QUEUE_CAPACITY / QUEUE_DATA_FILE / QUEUE_LEASE_TTL_MS 等环境变量
+  --reaper-interval-ms 250 \
+  --long-poll-ms 25000    # claim/controls 长轮询服务端最大挂起时长
+# 也可用 QUEUE_PORT / QUEUE_CAPACITY / QUEUE_DATA_FILE / QUEUE_LEASE_TTL_MS / QUEUE_LONG_POLL_MS 等环境变量
 ```
 
 启动后 `curl http://127.0.0.1:4100/health` 返回 `{"ok":true,...}`。
@@ -106,6 +111,12 @@ node dist/src/worker.js --server http://127.0.0.1:4100 --id worker-3 --poll-ms 1
 worker 每个任务会拉起一个 `node dist/src/mock-compile.js` 子进程执行模拟编译，
 并按 `heartbeatMs` 续租；日志会打印领取、续租失败、杀进程、结果接受等关键事件。
 `Ctrl-C` 停止 worker 时会一并结束它的编译子进程。
+
+> worker 的领活与控制消息通道默认使用**长轮询**（请求体/查询带 `waitMs`，默认 25s，
+> 可用 `--long-poll-ms` / `QUEUE_WORKER_LONG_POLL_MS` 调整）：空队列时请求挂在服务端，
+> 不再按 `--poll-ms`（默认 200ms，测试常用 100ms）反复发请求；`--poll-ms` 现在只用于
+> 网络失败重连退避与满槽位时的本地检查间隔。服务端的长轮询上限由
+> `--long-poll-ms` / `QUEUE_LONG_POLL_MS` 钳制。
 
 > 想让局域网内其他机器上的 worker 接入：服务端加 `--host 0.0.0.0`，
 > worker 用 `--server http://<本机IP>:4100`。本项目按共享执行机本机使用设计。
@@ -245,6 +256,25 @@ node dist/src/worker.js --id takeover-worker --poll-ms 100
 - worker 并发槽位也按其名下 `active/expired` 租约数计数，默认每个 worker 同时只跑 1 个任务
   （`--concurrency` 可调）。
 
+### 5.1 长轮询等待与断开语义（空队列开销）
+
+- worker 的 claim 与 controls 各保持**一个**长轮询请求在途：服务端在同一同步临界区内先做一次
+  即时选择/取消息，结果为空且客户端带 `waitMs` 时把请求登记进内存等待表并挂起；
+- 提交任务（`submit`）、结果接受（`complete`）、结束确认（`confirmEnded` 回收额度并重排队）、
+  reaper/续租产生取消控制时，服务端发出变更通知，等待表被立即唤醒，各请求回到选择循环重新
+  执行上面的调度规则；挂起到期则返回 `204`/空控制，worker 立刻重挂；
+- 挂起期间**没有任何定时选择空转**：`/api/metrics` 的 `scheduler.selectionRuns` 只在真正进入
+  选择段时增长（每个 claim HTTP 请求到达时 1 次、每次事件唤醒重选 1 次）；
+- 等待请求在任务可派前断开（worker 进程被杀、`AbortController` 中止、连接重置）时，
+  服务端通过响应 `close` 事件把它移出等待表，处理循环按 `closed` 退出，**不会**为该等待调用
+  派发：不创建租约、不计入 `heldQuota`、不增加队首 `yieldCount`；
+- 长轮询注册表只在服务进程内存中，服务重启后随进程消失；worker 的长轮询遇到连接错误会按
+  退避重连，重启恢复后自动重新挂起，持久化的 seq/yieldCount/租约规则不受影响。
+
+> 量化验收（集成测试场景 5）：8 个真实空闲 worker 并行接入后空等 10s，
+> `claim+controls` HTTP 请求增量恰为 16（8+8），服务端选任务次数增量恰为 8；
+> 提交任务到任务进入 `running` 实测约 15ms，额度释放到新租约创建约 2ms，均远小于 500ms。
+
 ---
 
 ## 6. 租约、fencing、超时接手与配额回收
@@ -306,15 +336,16 @@ claim 派发 ──> active（worker 周期性 renew 延长 expiresAt）
 | --- | --- |
 | `GET /health` | 健康检查 |
 | `GET /api` | 服务信息与端点列表 |
-| `GET /api/stats` | 额度记账、计数、worker 槽位、任务摘要 |
+| `GET /api/stats` | 额度记账、计数、worker 槽位、任务摘要（含 `metrics` 计数快照） |
+| `GET /api/metrics` | 请求数（按归一化路由）、服务端选任务次数、派发/让行、长轮询挂起/超时/断连计数 |
 | `POST /api/tasks` | 提交任务：`{ "input": {...}, "quota": <正整数> }`；quota > capacity 返回 400 |
 | `GET /api/tasks` | 全部任务（按 seq） |
 | `GET /api/tasks/:id` | 任务详情（租约历史不含 token） |
-| `POST /api/claim` | worker 拉活：`{ "workerId": "...", "concurrency": 1 }`；无活返回 `204`；有活返回任务 + 租约（含 token、`heartbeatMs`）及是否发生让行 |
+| `POST /api/claim` | worker 拉活：`{ "workerId": "...", "concurrency": 1, "waitMs": <可选> }`；不带 `waitMs` 时保持即时语义（无活 `204`）；带 `waitMs>0` 时长轮询挂起，状态变化立即重选，到期仍无活返回 `204`；有活返回任务 + 租约（含 token、`heartbeatMs`）及是否发生让行 |
 | `POST /api/leases/:id/renew` | 续租：`{workerId, token}` |
 | `POST /api/leases/:id/complete` | 提交结果：`{workerId, token, ok, result?, error?}` |
 | `POST /api/leases/:id/ended` | 旧执行结束确认：`{workerId, token, reason?, signal?, exitCode?, note?}`（幂等） |
-| `GET /api/workers/:workerId/controls` | worker 取走控制消息（如 `cancel-lease`），取走即删 |
+| `GET /api/workers/:workerId/controls` | worker 取走控制消息（如 `cancel-lease`），取走即删；支持 `?waitMs=<ms>` 长轮询，有消息立即返回、到期返回 `{ "controls": [] }` |
 
 错误响应统一为 `{ "error": { "code": "...", "message": "..." } }`，
 常见 code：`BAD_QUOTA`、`QUOTA_EXCEEDS_CAPACITY`、`TASK_NOT_FOUND`、
@@ -337,11 +368,11 @@ npm test
 当前结果（本机连续多次运行）：
 
 ```
-结果: 54 通过 / 0 失败，总耗时 29.2s（要求 80 秒内）
+结果: 77 通过 / 0 失败，总耗时 48.0s（要求 80 秒内）
 全部场景断言通过 ✅
 ```
 
-四个场景与覆盖点：
+五个场景与覆盖点：
 
 1. **额度让行 + 重启持久化**（17 项）：C=4，`A(q2,9s)` 占额后提交队首 `H(q3)` 与
    `L/M(q1)`，断言 H 的让行次数依次为 0→1→2、峰值 `heldQuota=4`；**中途 SIGTERM 重启服务**
@@ -358,6 +389,16 @@ npm test
 4. **fencing + CLI**（14 项）：harness 亲自领活，错令牌 `403`、错 worker `403`、
    过期后正确令牌提交结果 `409 LEASE_EXPIRED`；结束确认后真实 worker 以 epoch2 完成；
    并用子进程方式跑 `cli submit/status/result/list/stats` 全链路断言。
+5. **空队列长轮询开销与唤醒时效**（23 项）：C=4，**并行拉起 8 个真实空闲 worker**，
+   经 `/api/metrics` 计数断言等待 10s 期间 8 条 claim + 8 条 controls 长轮询各只建立 1 次
+   （HTTP 请求增量合计 **16 ≤ 16**）、服务端选任务次数增量 **8 ≤ 16**、无超时重发；
+   提交新任务实测 ~15ms 进入 running（≤500ms）并由 `s5-w*` 完成；q4 占满后 q1 任务排队，
+   blocker 完成到新租约创建仅 ~2ms（≤500ms）；4 个裸长轮询等待者在可派前 abort，
+   断言服务端清理等待、abort 计数 ≥4、**从未产生 ghost 租约、heldQuota 不被占用、
+   YH 让行次数不被断开等待消耗**；随后 `YB(q2)+YH(q3)+YL(q1)` 验证并发等待下第一次让行
+   仍为 `YH.yieldCount=1`、`heldQuota=3`；**重启服务**后 YH 队首位置与 yieldCount=1
+   持久化、YB 同一 epoch1 跨重启完成、释放后 YH 仍优先派发（~2ms）且只 1 条租约，
+   重启后新任务 ~5ms 启动；100ms 配额采样全程 ≤ 4。
 
 测试内置 75s 全局看门狗与“整套 < 80s”元断言；单条等待均有超时，不会无限挂起。
 

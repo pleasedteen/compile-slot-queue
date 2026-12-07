@@ -10,9 +10,13 @@
  *   场景 3  单独重启队列服务：有效租约的编译继续，恢复后提交同一次执行结果；
  *           已完成任务再次重启后结果仍在、不重派，新任务正常；
  *   场景 4  租约 fencing：错误令牌 403、过期租约提交结果 409；CLI 提交/查询/结果。
+ *   场景 5  空队列长轮询：8 个真实空闲 worker 等待 10s 的 HTTP 请求与服务端
+ *           选任务次数均 ≤16；提交/释放额度后 ≤500ms 实际启动；任务可派前断开的
+ *           等待不产生租约/额度/让行；并发等待与服务重启后队首优先、两次让行、
+ *           配额记账规则继续成立。
  *
  * 全程采样 /api/stats，断言 heldQuota 永远不超过 capacity。
- * 预期总耗时 < 45s，全局看门狗 75s；结束打印可读汇总并以退出码表示成败。
+ * 预期总耗时 < 80s，全局看门狗 75s；结束打印可读汇总并以退出码表示成败。
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
@@ -329,7 +333,7 @@ function startSampler(url: string): { samples: Sample[]; stop: () => void } {
 // ---------------------------------------------------------------- 场景 1
 
 async function scenarioYieldAndRestart(root: string): Promise<void> {
-  section('场景 1/4  额度让行：队首最多两次让行；用尽后额度留给队首；重启后顺序/次数续算');
+  section('场景 1/5  额度让行：队首最多两次让行；用尽后额度留给队首；重启后顺序/次数续算');
   const dir = join(root, 's1-yield');
   mkdirSync(dir, { recursive: true });
   const port = await freePort();
@@ -444,7 +448,7 @@ async function scenarioYieldAndRestart(root: string): Promise<void> {
 // ---------------------------------------------------------------- 场景 2
 
 async function scenarioTakeover(root: string): Promise<void> {
-  section('场景 2/4  租约超时接手：卡死旧编译被 SIGTERM→SIGKILL 结束并确认，新进程 epoch2 重跑');
+  section('场景 2/5  租约超时接手：卡死旧编译被 SIGTERM→SIGKILL 结束并确认，新进程 epoch2 重跑');
   const dir = join(root, 's2-takeover');
   mkdirSync(dir, { recursive: true });
   const port = await freePort();
@@ -539,7 +543,7 @@ async function scenarioTakeover(root: string): Promise<void> {
 // ---------------------------------------------------------------- 场景 3
 
 async function scenarioRestartActiveLease(root: string): Promise<void> {
-  section('场景 3/4  只重启队列服务：有效租约的编译继续跑、恢复后可交结果；完成结果持久且不重派');
+  section('场景 3/5  只重启队列服务：有效租约的编译继续跑、恢复后可交结果；完成结果持久且不重派');
   const dir = join(root, 's3-restart');
   mkdirSync(dir, { recursive: true });
   const port = await freePort();
@@ -616,7 +620,7 @@ async function scenarioRestartActiveLease(root: string): Promise<void> {
 // ---------------------------------------------------------------- 场景 4
 
 async function scenarioFencingAndCli(root: string): Promise<void> {
-  section('场景 4/4  租约令牌 fencing（错令牌 403 / 过期提交 409）+ CLI 全链路');
+  section('场景 4/5  租约令牌 fencing（错令牌 403 / 过期提交 409）+ CLI 全链路');
   const dir = join(root, 's4-fence-cli');
   mkdirSync(dir, { recursive: true });
   const port = await freePort();
@@ -716,6 +720,234 @@ async function scenarioFencingAndCli(root: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- 场景 5
+
+async function scenarioLongPollEfficiency(root: string): Promise<void> {
+  section('场景 5/5  空队列长轮询开销：8 空闲 worker/10s 请求与选任务 ≤16；事件唤醒 500ms 启动；断连等待无租约/额度/让行；重启后规则不变');
+  const dir = join(root, 's5-longpoll');
+  mkdirSync(dir, { recursive: true });
+  const port = await freePort();
+  const env = new ServerEnv({
+    port,
+    dataFile: join(dir, 'state.json'),
+    capacity: 4,
+    ttl: 6000,
+    heartbeat: 1500,
+    reaper: 150,
+    killGrace: 500,
+  });
+  const sampler = startSampler(env.url);
+  const workers: Proc[] = [];
+  try {
+    await env.start();
+
+    // ---- A. 8 个真实 worker 并行接入，空队列等待 10s ----
+    // 计数基线在拉起 worker 之前取：窗口增量覆盖 8 次 claim + 8 次 controls 的长轮询建立。
+    const mSpawn = (await api(env.url, 'GET', '/api/metrics')).json;
+    const ids = Array.from({ length: 8 }, (_, i) => `s5-w${i}`);
+    for (const id of ids) {
+      workers.push(spawnNode(WORKER_JS, ['--server', env.url, '--id', id, '--poll-ms', '100'], {}, `worker:${id}`));
+    }
+    await waitFor(
+      '8 个 worker 的 claim/controls 长轮询全部挂起',
+      async () => {
+        const m = (await api(env.url, 'GET', '/api/metrics')).json;
+        return m.scheduler.claimWaiters >= 8 && m.scheduler.controlWaiters >= 8 ? true : false;
+      },
+      { timeout: 8000, interval: 100 },
+    );
+    const mParked = (await api(env.url, 'GET', '/api/metrics')).json;
+    check(
+      '8 个已连接空闲 worker 各保持 1 个 claim + 1 个 controls 长轮询',
+      mParked.scheduler.claimWaiters === 8 && mParked.scheduler.controlWaiters === 8,
+      `claim=${mParked.scheduler.claimWaiters} control=${mParked.scheduler.controlWaiters}`,
+    );
+
+    const windowStart = Date.now();
+    await sleep(10_000);
+    const windowMs = Date.now() - windowStart;
+    const m10 = (await api(env.url, 'GET', '/api/metrics')).json;
+    const claimReqs = m10.requests.claim - mSpawn.requests.claim;
+    const controlReqs = m10.requests.controls - mSpawn.requests.controls;
+    const selectionRuns = m10.scheduler.selectionRuns - mSpawn.scheduler.selectionRuns;
+    check(
+      `8 个空闲 worker 等待 ${windowMs}ms（约 10s）：claim+controls HTTP 请求合计 ${claimReqs + controlReqs} ≤ 16`,
+      claimReqs + controlReqs <= 16,
+      `claim=${claimReqs} controls=${controlReqs}`,
+    );
+    check(
+      `同期服务端选任务次数 ${selectionRuns} ≤ 16（挂起不做空转选择）`,
+      selectionRuns <= 16,
+      `selectionRuns=${selectionRuns}`,
+    );
+    check(
+      '计数口径精确：每 worker 仅 1 次 claim 初始选择（共 8）、1 次 controls 请求（共 8），窗口内无超时重发',
+      selectionRuns === 8 && claimReqs === 8 && controlReqs === 8,
+      `sel=${selectionRuns} claimReq=${claimReqs} ctrlReq=${controlReqs}`,
+    );
+
+    // ---- B. 提交新任务：事件驱动唤醒，500ms 内实际进入 running ----
+    const tSubmit = Date.now();
+    const fast = await submitTask(env.url, { name: 'lp-fast', durationMs: 200 }, 1);
+    await waitFor(
+      `场景5 新任务 ${fast.id} 快速 running`,
+      async () => {
+        const t = await getTask(env.url, fast.id);
+        return t.status === 'running' ? t : false;
+      },
+      { timeout: 2000, interval: 10 },
+    );
+    const startLatency = Date.now() - tSubmit;
+    check(`提交新任务后 ${startLatency}ms 内实际启动（要求 ≤500ms）`, startLatency <= 500, `${startLatency}ms`);
+    const fastDone = await waitTaskStatus(env.url, fast.id, 'succeeded', 8000);
+    check(
+      '长轮询唤醒的空闲 worker 实际完成编译，且领取者是 8 个 s5 worker 之一',
+      fastDone.status === 'succeeded' &&
+        /lp-fast/.test(String(fastDone.result?.output ?? '')) &&
+        /^s5-w\d+$/.test(fastDone.leases[0]?.workerId ?? ''),
+      `worker=${fastDone.leases[0]?.workerId}`,
+    );
+
+    // ---- C. 释放额度后：服务端时间戳度量的派发延迟 ≤ 500ms ----
+    const blocker = await submitTask(env.url, { name: 'lp-blocker', durationMs: 1200 }, 4);
+    await waitTaskStatus(env.url, blocker.id, 'running', 4000);
+    const waiter = await submitTask(env.url, { name: 'lp-waiter', durationMs: 200 }, 1);
+    await sleep(300);
+    let w = await getTask(env.url, waiter.id);
+    check('总额度被 q4 任务占满时，q1 等待任务保持排队（无额度不派发）', w.status === 'queued', `status=${w.status}`);
+    const bDone = await waitTaskStatus(env.url, blocker.id, 'succeeded', 8000);
+    await waitTaskStatus(env.url, waiter.id, 'running', 3000);
+    w = await getTask(env.url, waiter.id);
+    const releaseToDispatch = (w.leases[0]?.createdAt ?? 0) - (bDone.finishedAt ?? 0);
+    check(
+      `额度释放到等待任务租约创建间隔 ${releaseToDispatch}ms ≤ 500ms（事件唤醒而非轮询）`,
+      releaseToDispatch >= -100 && releaseToDispatch <= 500,
+      `delta=${releaseToDispatch}ms`,
+    );
+    const wDone = await waitTaskStatus(env.url, waiter.id, 'succeeded', 8000);
+    check('额度释放后等待任务正常完成', wDone.status === 'succeeded');
+
+    // ---- D. 任务可派前已断开的长轮询：不产租约、不占额度、不消耗让行 ----
+    const ghosts = ['s5-ghost-1', 's5-ghost-2', 's5-ghost-3', 's5-ghost-4'];
+    const ghostAcs: AbortController[] = [];
+    for (const gid of ghosts) {
+      const ac = new AbortController();
+      ghostAcs.push(ac);
+      void fetch(`${env.url}/api/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workerId: gid, concurrency: 1, waitMs: 20_000 }),
+        signal: ac.signal,
+      }).catch(() => undefined);
+    }
+    await waitFor(
+      '4 个 ghost 长轮询挂起（共 12 个 claim 等待）',
+      async () => {
+        const m = (await api(env.url, 'GET', '/api/metrics')).json;
+        return m.scheduler.claimWaiters >= 12 ? true : false;
+      },
+      { timeout: 5000, interval: 80 },
+    );
+    for (const ac of ghostAcs) ac.abort();
+    await waitFor(
+      'ghost 断开后服务端移除等待并计入 abort',
+      async () => {
+        const m = (await api(env.url, 'GET', '/api/metrics')).json;
+        return m.scheduler.claimWaiters <= 8 && m.scheduler.longPollClaimAborts >= 4 ? true : false;
+      },
+      { timeout: 5000, interval: 80 },
+    );
+    const mGhost = (await api(env.url, 'GET', '/api/metrics')).json;
+    check(
+      '已断开等待被清理：claim 等待表回落为 8 个真实 worker，abort 计数 ≥4',
+      mGhost.scheduler.claimWaiters === 8 && mGhost.scheduler.longPollClaimAborts >= 4,
+      `waiters=${mGhost.scheduler.claimWaiters} aborts=${mGhost.scheduler.longPollClaimAborts}`,
+    );
+
+    // 让行序列：YB(q2,4s) 占 2/4 -> YH(q3) 队首放不下且无后续 -> yield=0；
+    // 再提交 YL(q1) -> 真实并发等待者按规则发出第 1 张让行许可并派 YL。
+    const yb = await submitTask(env.url, { name: 's5-YB-blocker', durationMs: 4000 }, 2);
+    await waitTaskStatus(env.url, yb.id, 'running', 4000);
+    const yh = await submitTask(env.url, { name: 's5-YH-head', durationMs: 600 }, 3);
+    await sleep(300);
+    let yhT = await getTask(env.url, yh.id);
+    check('YH(q3) 遇剩余 2 额度且暂无后续：排队且 yieldCount=0（不凭空发许可）', yhT.status === 'queued' && yhT.yieldCount === 0, `status=${yhT.status} yield=${yhT.yieldCount}`);
+    const yl = await submitTask(env.url, { name: 's5-YL-bypass', durationMs: 1500 }, 1);
+    await waitTaskStatus(env.url, yl.id, 'running', 4000);
+    yhT = await getTask(env.url, yh.id);
+    const ylT = await getTask(env.url, yl.id);
+    check(
+      '并发等待下第一次让行仍严格按规则：YH.yieldCount=1 且 YL 由 s5 worker 执行',
+      yhT.yieldCount === 1 && yhT.status === 'queued' && /^s5-w\d+$/.test(ylT.leases[0]?.workerId ?? ''),
+      `yield=${yhT.yieldCount} ylWorker=${ylT.leases[0]?.workerId}`,
+    );
+    const allTasks = (await api(env.url, 'GET', '/api/tasks')).json.tasks as any[];
+    const ghostLeases = allTasks.flatMap((t) => t.leases).filter((l) => String(l.workerId).startsWith('s5-ghost-'));
+    check('任务可派前断开的 ghost 等待从未产生租约', ghostLeases.length === 0, `ghostLeases=${ghostLeases.length}`);
+    const stD = (await api(env.url, 'GET', '/api/stats')).json;
+    check('断开等待不占额度：当前 heldQuota=3（YB2+YL1），无 ghost 配额', stD.heldQuota === 3, `held=${stD.heldQuota}`);
+
+    // ---- E. 队列服务重启：长轮询自动重连，队首优先/让行次数持久化/占额规则继续 ----
+    step('场景5：重启队列服务（8 个 worker 与 YB/YL 编译进程保持运行）');
+    await env.restart();
+    const yhAfterRestart = await getTask(env.url, yh.id);
+    check(
+      '重启后 YH 仍是排队队首且 yieldCount=1 从状态文件恢复',
+      yhAfterRestart.status === 'queued' && yhAfterRestart.yieldCount === 1,
+      `status=${yhAfterRestart.status} yield=${yhAfterRestart.yieldCount}`,
+    );
+    const listAfter = (await api(env.url, 'GET', '/api/tasks')).json.tasks as any[];
+    const queuedOrder = listAfter.filter((t) => t.status === 'queued').map((t) => t.id);
+    check('重启后排队顺序仍按 seq（YH 位于队首）', queuedOrder[0] === yh.id, `queued=${queuedOrder.join(',')}`);
+
+    const ylDone = await waitTaskStatus(env.url, yl.id, 'succeeded', 10_000);
+    check('让行任务 YL 在服务重启期间/之后正常完成', ylDone.status === 'succeeded');
+    const ybDone = await waitTaskStatus(env.url, yb.id, 'succeeded', 12_000);
+    check(
+      '长任务 YB 的同一租约执行跨重启完成（未因重启被判定超时/重派）',
+      ybDone.status === 'succeeded' && ybDone.leases.length === 1 && ybDone.result?.attempt === 1,
+      `status=${ybDone.status} leases=${ybDone.leases.length}`,
+    );
+
+    // YB 释放 2 额度后，队首 YH(q3) 仍需等全部 4 额度空闲（YL 已完成）-> 立即优先派发
+    await waitTaskStatus(env.url, yh.id, 'running', 5000);
+    const yhRun = await getTask(env.url, yh.id);
+    const yhDispatchLatency = (yhRun.leases[0]?.createdAt ?? 0) - (ybDone.finishedAt ?? 0);
+    check(
+      `重启并释放额度后队首 YH 优先派发（时间戳差 ${yhDispatchLatency}ms ≤ 500ms，且只 1 条租约）`,
+      yhRun.status === 'running' && yhRun.leases.length === 1 && yhDispatchLatency <= 500,
+      `delta=${yhDispatchLatency}ms leases=${yhRun.leases.length}`,
+    );
+    const yhDone = await waitTaskStatus(env.url, yh.id, 'succeeded', 8000);
+    check('YH 最终成功、全程仅 epoch1（两次让行/队首优先规则未被长轮询破坏）', yhDone.status === 'succeeded' && yhDone.leases.length === 1 && yhDone.result?.attempt === 1);
+
+    const tPost = Date.now();
+    const post = await submitTask(env.url, { name: 's5-post-restart', durationMs: 150 }, 1);
+    await waitFor(
+      '重启恢复后新任务快速 running',
+      async () => {
+        const t = await getTask(env.url, post.id);
+        return t.status === 'running' ? t : false;
+      },
+      { timeout: 3000, interval: 10 },
+    );
+    const postLatency = Date.now() - tPost;
+    check(`服务重启恢复后提交任务 ${postLatency}ms 内启动（≤500ms）`, postLatency <= 500, `${postLatency}ms`);
+    const postDone = await waitTaskStatus(env.url, post.id, 'succeeded', 8000);
+    check('重启后新提交任务正常完成', postDone.status === 'succeeded');
+
+    const maxHeld = Math.max(...sampler.samples.map((s) => s.held), 0);
+    check(`场景5 配额采样不变量：全程 heldQuota 最大值 ${maxHeld} ≤ 4`, maxHeld <= 4, `max=${maxHeld}`);
+  } catch (e) {
+    check('场景 5 执行无异常', false, errText(e).split('\n').slice(0, 4).join(' | '));
+    dumpLogs('场景5', [env.proc, ...workers].filter(Boolean) as Proc[]);
+  } finally {
+    sampler.stop();
+    for (const w of workers) await stopProc(w);
+    await env.stop();
+  }
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main(): Promise<void> {
@@ -735,6 +967,7 @@ async function main(): Promise<void> {
     await scenarioTakeover(tempRoot);
     await scenarioRestartActiveLease(tempRoot);
     await scenarioFencingAndCli(tempRoot);
+    await scenarioLongPollEfficiency(tempRoot);
   } catch (e) {
     check('测试主流程无未捕获异常', false, errText(e));
   } finally {

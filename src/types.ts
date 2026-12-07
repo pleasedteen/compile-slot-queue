@@ -182,6 +182,68 @@ export interface QueueStats {
   yieldPermitsUsed: number;
   workers: StatsWorkerLine[];
   tasks: StatsTaskLine[];
+  /** 长轮询/请求/选任务计数（用于观测空队列开销与事件唤醒） */
+  metrics?: MetricsSnapshot;
+}
+
+/**
+ * 服务端运行计数快照。
+ *
+ * 空队列优化的验收口径：8 个空闲 worker 在 10s 内产生的
+ * claim+controls HTTP 请求数与服务端选任务（selectionRuns）次数都应 <= 16。
+ * 计数均为进程生命周期内的累计值，测试可在窗口前后取快照做差。
+ */
+export interface MetricsSnapshot {
+  serverTime: number;
+  startedAt: number;
+  uptimeMs: number;
+  /** 全部 HTTP 请求数（在路由分发入口计数） */
+  httpRequestsTotal: number;
+  /** 归一化路由 -> 请求次数 */
+  routeCounts: Record<string, number>;
+  requests: {
+    total: number;
+    claim: number;
+    controls: number;
+    tasksSubmit: number;
+    tasksGet: number;
+    stats: number;
+    metrics: number;
+    health: number;
+    leases: number;
+  };
+  scheduler: {
+    /** 服务端实际执行调度选择算法的次数（每次 QueueService.claim 进入选择段计 1） */
+    selectionRuns: number;
+    /** 其中真正创建租约、派出任务的次数 */
+    dispatches: number;
+    /** 选择后返回空（无可派任务/规则不允许）的次数 */
+    emptySelections: number;
+    /** 调度中实际发出的让行许可数 */
+    yieldsIssued: number;
+    /** 当前挂起的 claim 长轮询数 */
+    claimWaiters: number;
+    /** 当前挂起的 controls 长轮询数 */
+    controlWaiters: number;
+    longPollClaimOpened: number;
+    /** 长轮询被状态变化唤醒后重新选择的次数 */
+    longPollClaimWakeRuns: number;
+    longPollClaimTimeouts: number;
+    /** 客户端在可派前断开的长轮询数（这些等待不会产生租约/额度/让行） */
+    longPollClaimAborts: number;
+    longPollControlOpened: number;
+    longPollControlTimeouts: number;
+    longPollControlAborts: number;
+    controlMessagesDelivered: number;
+  };
+  /** 扁平别名，方便外部测试直接读取 */
+  httpRequests: number;
+  requestCount: number;
+  claimRequests: number;
+  controlRequests: number;
+  selectionCount: number;
+  selectionRuns: number;
+  scheduleCount: number;
 }
 
 /** 每个队首最多发出的让行许可数 */

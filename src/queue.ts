@@ -13,6 +13,7 @@
  */
 import type { ServerConfig } from './config';
 import { StateStore } from './store';
+import { QueueMetrics } from './metrics';
 import {
   MAX_YIELDS_PER_HEAD,
   type ControlMessage,
@@ -53,6 +54,16 @@ interface QuotaTotals {
 }
 
 export class QueueService {
+  /** 进程内运行计数（请求/选任务/长轮询），不持久化 */
+  readonly metrics = new QueueMetrics();
+
+  /**
+   * 队列变更监听者（长轮询 Hub 订阅）。任何可能让挂起 claim 变得可派、
+   * 或产生新控制消息的状态转移后都会同步发出通知；监听者只做唤醒，
+   * 真正的选择仍在各请求自己的同步临界区里调用 claim 完成。
+   */
+  private readonly changeListeners = new Set<() => void>();
+
   constructor(
     readonly store: StateStore,
     readonly config: ServerConfig,
@@ -60,6 +71,24 @@ export class QueueService {
 
   get state() {
     return this.store.state;
+  }
+
+  /** 订阅队列变更通知；返回取消订阅函数 */
+  onQueueChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private emitQueueChange(): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener();
+      } catch (e) {
+        console.error('[queue] 变更通知监听者异常:', e);
+      }
+    }
   }
 
   // ---------------------------------------------------------------- 查询
@@ -117,6 +146,7 @@ export class QueueService {
           workerId: cur ? cur.workerId : null,
         };
       }),
+      metrics: this.metrics.snapshot(now),
     };
   }
 
@@ -161,6 +191,7 @@ export class QueueService {
     };
     s.tasks[task.id] = task;
     this.store.save();
+    this.emitQueueChange();
     return publicTask(task);
   }
 
@@ -201,6 +232,11 @@ export class QueueService {
       return null;
     }
 
+    // 进入真正的调度选择段：计一次“服务端选任务”。
+    // 长轮询下每个挂起请求在到达时选一次、被事件唤醒后再选一次；
+    // 挂起等待本身不会在定时器里空转选择。
+    this.metrics.selectionRuns += 1;
+
     const totals = this.quotaTotals();
     const available = this.config.capacity - totals.held;
     const queued = Object.values(s.tasks)
@@ -208,6 +244,7 @@ export class QueueService {
       .sort((a, b) => a.seq - b.seq);
 
     if (queued.length === 0 || available <= 0) {
+      this.metrics.emptySelections += 1;
       return null;
     }
 
@@ -219,15 +256,18 @@ export class QueueService {
     if (head.quota > available) {
       if (head.yieldCount >= MAX_YIELDS_PER_HEAD) {
         // 让行额度已用尽：空出的额度留给队首，不允许后续任务插队
+        this.metrics.emptySelections += 1;
         return null;
       }
       const bypass = queued.slice(1).find((t) => t.quota <= available);
       if (!bypass) {
         // 没有任何后续任务放得进，不发出让行许可
+        this.metrics.emptySelections += 1;
         return null;
       }
       head.yieldCount += 1;
       head.updatedAt = now;
+      this.metrics.yieldsIssued += 1;
       chosen = bypass;
       yielded = true;
       headForYield = head;
@@ -235,6 +275,9 @@ export class QueueService {
 
     const lease = this.createLease(chosen, workerId, now);
     this.store.save();
+    this.metrics.dispatches += 1;
+    // 派发改变了额度占用，唤醒其他挂起等待者重新评估（它们大概率仍为空并继续挂起）
+    this.emitQueueChange();
 
     return {
       task: publicTask(chosen),
@@ -283,6 +326,7 @@ export class QueueService {
       lease.expiredAt = now;
       this.pushCancel(task, lease, 'lease-timeout-on-renew');
       this.store.save();
+      this.emitQueueChange(); // 新控制消息已入队，唤醒 controls 长轮询
       throw new HttpError(409, 'LEASE_EXPIRED', '租约已超时，请停止本次执行并确认结束');
     }
     lease.expiresAt = now + lease.ttlMs;
@@ -324,6 +368,7 @@ export class QueueService {
       lease.expiredAt = now;
       this.pushCancel(task, lease, 'lease-timeout-on-complete');
       this.store.save();
+      this.emitQueueChange();
       throw new HttpError(409, 'LEASE_EXPIRED', '租约已超时，结果不予接受；请确认执行已结束');
     }
     // 双重保险：当前指针必须仍是该租约
@@ -354,6 +399,8 @@ export class QueueService {
       task.error = payload.error ?? '工作进程报告执行失败';
     }
     this.store.save();
+    // 结果被接受 -> 租约 completed、配额释放：立即唤醒挂起的 claim 等待者
+    this.emitQueueChange();
     return publicTask(task);
   }
 
@@ -398,6 +445,9 @@ export class QueueService {
       requeued = true;
     }
     this.store.save();
+    // 旧执行确认结束 -> 配额此刻才回收、任务按原 seq 重新排队：
+    // 立即唤醒挂起的 claim 等待者，保证 500ms 内派发给有空槽的 worker
+    this.emitQueueChange();
     return { task: publicTask(task), lease: stripToken(lease), requeued, idempotent: false };
   }
 
@@ -432,7 +482,11 @@ export class QueueService {
         }
       }
     }
-    if (changed) this.store.save();
+    if (changed) {
+      this.store.save();
+      // 超时取消控制已入队：立即唤醒对应 worker 的 controls 长轮询
+      this.emitQueueChange();
+    }
     return expired;
   }
 
