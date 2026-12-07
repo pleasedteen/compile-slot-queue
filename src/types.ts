@@ -76,11 +76,22 @@ export interface LeaseRecord {
   lastRenewedAt?: number;
   expiredAt?: number;
   endedAt?: number;
-  /** completed | lease-timeout-cancel | worker-abort | completed-after-expiry ... */
+  /** completed | lease-timeout-cancel | worker-abort | reaper:* ... */
   endReason?: string;
   endSignal?: string;
   endExitCode?: number | null;
   endNote?: string;
+  /** 领取该租约的 worker 进程 PID（同机探测 worker 存活用） */
+  workerPid?: number;
+  /** worker 通过 /started 登记的编译子进程 PID（服务端孤儿回收的依据） */
+  compilePid?: number;
+  /** 登记时 /proc/<pid>/stat 的 starttime，用于识别 PID 复用 */
+  compilePidKey?: string;
+  /** 编译子进程登记启动的时间 */
+  compileStartedAt?: number;
+  /** 服务端代为终止孤儿编译：发出 SIGTERM / SIGKILL 的时间 */
+  orphanTermSentAt?: number;
+  orphanKillSentAt?: number;
 }
 
 export interface TaskRecord {
@@ -109,6 +120,8 @@ export interface WorkerRecord {
   concurrency: number;
   registeredAt: number;
   lastSeenAt: number;
+  /** worker 进程 PID（领取时自报，同机存活探测用） */
+  pid?: number;
 }
 
 export interface ControlMessage {

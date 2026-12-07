@@ -10,8 +10,12 @@
  *   租约只有在 completed（结果被接受）或 ended（旧执行确认结束）后才释放。
  *   租约过期并不立即释放配额——旧执行可能还在跑，必须等结束确认，
  *   这样任意时刻“实际/可能在跑”的任务额度之和不会超过 capacity。
+ *
+ * 结束确认有两个来源：worker 主动上报（/ended），或服务端 reapOrphans
+ * 在 worker 已死/确认送不到时按 PID 实测后代为确认（见 reapOrphans 注释）。
  */
 import type { ServerConfig } from './config';
+import { pidStartKey, probePid, trySignalMockCompile } from './procops';
 import { StateStore } from './store';
 import {
   MAX_YIELDS_PER_HEAD,
@@ -176,7 +180,7 @@ export class QueueService {
    *      给 H 记一张让行许可（yieldCount+1，持久化）并派该后续任务；
    *    - H 放不下且让行已用完 -> 不绕过 H，本次 claim 返回空，等额度释放。
    */
-  claim(workerId: string, concurrencyRaw: unknown): ClaimOutcome | null {
+  claim(workerId: string, concurrencyRaw: unknown, workerPidRaw?: unknown): ClaimOutcome | null {
     if (!workerId || typeof workerId !== 'string') {
       throw new HttpError(400, 'BAD_WORKER', 'workerId 不能为空');
     }
@@ -184,6 +188,10 @@ export class QueueService {
       typeof concurrencyRaw === 'number' && Number.isInteger(concurrencyRaw) && concurrencyRaw > 0
         ? concurrencyRaw
         : 1;
+    const workerPid =
+      typeof workerPidRaw === 'number' && Number.isInteger(workerPidRaw) && workerPidRaw > 0
+        ? workerPidRaw
+        : undefined;
 
     const s = this.state;
     const now = Date.now();
@@ -193,6 +201,7 @@ export class QueueService {
       concurrency,
       registeredAt: existingWorker?.registeredAt ?? now,
       lastSeenAt: now,
+      pid: workerPid ?? existingWorker?.pid,
     };
 
     const occupied = this.workerOccupiedSlots(workerId);
@@ -233,7 +242,7 @@ export class QueueService {
       headForYield = head;
     }
 
-    const lease = this.createLease(chosen, workerId, now);
+    const lease = this.createLease(chosen, workerId, now, workerPid);
     this.store.save();
 
     return {
@@ -246,11 +255,12 @@ export class QueueService {
     };
   }
 
-  private createLease(task: TaskRecord, workerId: string, now: number): LeaseRecord {
+  private createLease(task: TaskRecord, workerId: string, now: number, workerPid?: number): LeaseRecord {
     const lease: LeaseRecord = {
       id: newLeaseId(),
       epoch: task.leases.length + 1,
       workerId,
+      workerPid,
       token: newToken(),
       status: 'active',
       createdAt: now,
@@ -291,6 +301,54 @@ export class QueueService {
     task.updatedAt = now;
     this.store.save();
     return { expiresAt: lease.expiresAt, heartbeatMs: this.config.heartbeatMs, ttlMs: lease.ttlMs };
+  }
+
+  // ---------------------------------------------------------------- 编译启动登记
+
+  /**
+   * worker 拉起编译子进程后登记其 PID。这是服务端孤儿回收的依据：
+   * 只有登记过 compilePid 的租约，服务端才按“编译可能仍在跑”处理；
+   * 未登记的过期租约在宽限后按“无编译在跑”直接回收
+   * （worker 侧保证：登记不成功的编译会在租约到期前被它自己杀掉）。
+   *
+   * 与 renew 相同的 fencing：租约必须 active 且未过期，否则 409 ——
+   * 已被回收/接手的旧许可即使迟到，也不允许登记启动编译。
+   */
+  markStarted(
+    leaseId: string,
+    workerId: string,
+    token: string,
+    compilePidRaw: unknown,
+    workerPidRaw?: unknown,
+  ): { expiresAt: number; heartbeatMs: number } {
+    const { task, lease } = this.findLease(leaseId);
+    this.authorize(lease, workerId, token);
+    const compilePid = Number(compilePidRaw);
+    if (!Number.isInteger(compilePid) || compilePid <= 0) {
+      throw new HttpError(400, 'BAD_PID', 'compilePid 必须是正整数');
+    }
+    const now = Date.now();
+    if (lease.status !== 'active') {
+      throw new HttpError(409, 'LEASE_NOT_ACTIVE', `租约状态为 ${lease.status}，不能登记编译启动`, {
+        leaseStatus: lease.status,
+        epoch: lease.epoch,
+      });
+    }
+    if (now > lease.expiresAt) {
+      lease.status = 'expired';
+      lease.expiredAt = now;
+      this.pushCancel(task, lease, 'lease-timeout-on-started');
+      this.store.save();
+      throw new HttpError(409, 'LEASE_EXPIRED', '租约已超时，不能登记编译启动；请停止本次执行');
+    }
+    lease.compilePid = compilePid;
+    lease.compilePidKey = pidStartKey(compilePid);
+    lease.compileStartedAt = now;
+    if (typeof workerPidRaw === 'number' && Number.isInteger(workerPidRaw) && workerPidRaw > 0) {
+      lease.workerPid = workerPidRaw;
+    }
+    this.store.save();
+    return { expiresAt: lease.expiresAt, heartbeatMs: this.config.heartbeatMs };
   }
 
   // ---------------------------------------------------------------- 结果提交（fencing）
@@ -434,6 +492,115 @@ export class QueueService {
     }
     if (changed) this.store.save();
     return expired;
+  }
+
+  /**
+   * 孤儿回收：worker 被强杀 / 领活响应丢失 / 结束确认送不到时，
+   * 原 worker 永远不会来确认结束，服务端在宽限过后按 PID 实测处置：
+   *
+   *  - 从未登记编译进程（compilePid 缺失）：worker 的 /started 闸门保证
+   *    “未登记的编译活不过租约到期”，此时必定没有编译在跑 -> 直接回收；
+   *  - 编译进程已退出（含僵尸、PID 被复用）：确认旧编译真正结束后回收；
+   *  - 编译仍在跑且 worker 活着未僵硬：继续等 worker 自己的结束确认；
+   *  - 编译仍在跑但 worker 已死/僵硬：服务端代为 SIGTERM ->（宽限）-> SIGKILL，
+   *    确认退出后才回收。
+   *
+   * 回收 = 租约转 ended + 任务按原 seq 重新入队（yieldCount 保留），
+   * 与 confirmEnded 的语义完全一致。返回可打印的事件日志行。
+   */
+  reapOrphans(now: number = Date.now()): string[] {
+    const events: string[] = [];
+    let changed = false;
+    for (const task of Object.values(this.state.tasks)) {
+      for (const lease of task.leases) {
+        if (lease.status !== 'expired') continue;
+        const expiredAt = lease.expiredAt ?? lease.expiresAt;
+        if (now < expiredAt + this.config.orphanGraceMs) continue;
+
+        const compilePid = lease.compilePid;
+        if (compilePid === undefined) {
+          this.reclaimLease(task, lease, now, 'reaper:no-compile-registered');
+          events.push(
+            `租约 ${lease.id}（${task.id}#${lease.epoch} worker=${lease.workerId}）过期后超过宽限仍无编译登记，` +
+              `按“编译未启动”回收占用，任务 ${task.id} 以原队位重新排队`,
+          );
+          changed = true;
+          continue;
+        }
+
+        const probe = probePid(compilePid, lease.compilePidKey);
+        if (probe === 'dead') {
+          const signaled = lease.orphanKillSentAt !== undefined || lease.orphanTermSentAt !== undefined;
+          this.reclaimLease(
+            task,
+            lease,
+            now,
+            signaled ? 'reaper:orphan-terminated' : 'reaper:compile-exited',
+            lease.orphanKillSentAt !== undefined ? 'SIGKILL' : lease.orphanTermSentAt !== undefined ? 'SIGTERM' : undefined,
+          );
+          events.push(
+            `旧编译 pid=${compilePid}（${task.id}#${lease.epoch}）已确认退出，回收占用，任务 ${task.id} 以原队位重新排队` +
+              (signaled ? '（由服务端代为终止）' : ''),
+          );
+          changed = true;
+          continue;
+        }
+
+        // 编译仍在跑：worker 活着且未僵硬 -> 等它自己的结束确认
+        const workerAlive = lease.workerPid !== undefined && probePid(lease.workerPid) === 'alive';
+        const stale = now > expiredAt + this.config.workerStaleMs;
+        if (workerAlive && !stale) continue;
+
+        // worker 已死或僵硬：服务端代为终止孤儿编译（先 SIGTERM，宽限后 SIGKILL）
+        if (lease.orphanTermSentAt === undefined) {
+          if (trySignalMockCompile(compilePid, 'SIGTERM', lease.compilePidKey)) {
+            lease.orphanTermSentAt = now;
+            changed = true;
+            events.push(
+              `worker ${lease.workerId}(pid=${lease.workerPid ?? '?'}) ${workerAlive ? '僵硬' : '已退出'}，` +
+                `服务端代为向孤儿编译 pid=${compilePid}（${task.id}#${lease.epoch}）发 SIGTERM`,
+            );
+          }
+        } else if (
+          lease.orphanKillSentAt === undefined &&
+          now - lease.orphanTermSentAt >= this.config.killGraceMs
+        ) {
+          if (trySignalMockCompile(compilePid, 'SIGKILL', lease.compilePidKey)) {
+            lease.orphanKillSentAt = now;
+            changed = true;
+            events.push(
+              `孤儿编译 pid=${compilePid}（${task.id}#${lease.epoch}）在 SIGTERM 宽限后仍存活，服务端升级为 SIGKILL`,
+            );
+          }
+        }
+      }
+    }
+    if (changed) this.store.save();
+    return events;
+  }
+
+  /**
+   * 服务端回收占用：租约转 ended、释放配额，任务按原 seq 重新入队
+   * （yieldCount 保持不变）。与 confirmEnded 的转移完全同构。
+   */
+  private reclaimLease(
+    task: TaskRecord,
+    lease: LeaseRecord,
+    now: number,
+    reason: string,
+    signal?: string,
+  ): void {
+    lease.status = 'ended';
+    lease.endedAt = now;
+    lease.endReason = reason;
+    if (signal !== undefined) lease.endSignal = signal;
+    lease.endNote =
+      `服务端回收：workerPid=${lease.workerPid ?? '-'} compilePid=${lease.compilePid ?? '-'}`.slice(0, 1000);
+    if (task.status === 'running' && task.currentLeaseId === lease.id) {
+      task.status = 'queued';
+      task.currentLeaseId = null;
+      task.updatedAt = now;
+    }
   }
 
   private pushCancel(task: TaskRecord, lease: LeaseRecord, reason: string, saveAfter = true): void {

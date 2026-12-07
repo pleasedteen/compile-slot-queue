@@ -12,7 +12,38 @@
  *    用于验证 worker 必须 SIGKILL 才能结束卡死的旧执行。
  *
  * worker 从 stdout 中解析最后一行 `MOCK_RESULT {...}` 作为结果。
+ *
+ * 观测钩子：设置环境变量 MOCK_EVENT_LOG 时，把 start/exit 等生命周期事件
+ * 以 JSON 行追加到该文件（位于队列账本之外，供集成测试独立验证启停顺序）。
  */
+
+import { appendFileSync } from 'node:fs';
+
+/** 父进程（worker）可能已死：stdout 管道断裂时写日志不能拖垮编译进程本身 */
+process.stdout.on('error', () => undefined);
+process.stderr.on('error', () => undefined);
+
+const EVENT_LOG = process.env.MOCK_EVENT_LOG;
+
+function appendEvent(event: string, extra: Record<string, unknown> = {}): void {
+  if (!EVENT_LOG) return;
+  try {
+    appendFileSync(
+      EVENT_LOG,
+      `${JSON.stringify({
+        t: Date.now(),
+        src: 'mock',
+        event,
+        taskId: process.env.MOCK_TASK_ID,
+        epoch: Number(process.env.MOCK_ATTEMPT ?? '1') || 1,
+        pid: process.pid,
+        ...extra,
+      })}\n`,
+    );
+  } catch {
+    /* 观测通道失败不影响编译 */
+  }
+}
 
 interface AttemptSpec {
   mode?: 'ok' | 'fail' | 'hang';
@@ -45,6 +76,7 @@ function emitEnvelopeAndExit(
   exitCode: number,
 ): void {
   const line = `MOCK_RESULT ${JSON.stringify(envelope)}\n`;
+  appendEvent('exit', { code: exitCode, ok: envelope.ok === true });
   process.stdout.write(line, () => {
     process.exit(exitCode);
   });
@@ -78,14 +110,17 @@ function main(): void {
   log(
     `start mode=${spec.mode} durationMs=${spec.durationMs} ignoreTerm=${spec.ignoreTerm} memoryMb=${input.memoryMb ?? '-'}`,
   );
+  appendEvent('start', { name, mode: spec.mode });
 
   process.on('SIGTERM', () => {
     log('received SIGTERM');
     if (spec.ignoreTerm) {
       log('SIGTERM ignored by stuck compile (will need SIGKILL)');
+      appendEvent('sigterm-ignored');
       return; // 不退出：模拟不可中断的卡死编译
     }
     log('terminating on SIGTERM');
+    appendEvent('exit', { code: 143, signal: 'SIGTERM' });
     process.exit(143);
   });
   process.on('SIGINT', () => {

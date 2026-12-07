@@ -53,6 +53,8 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
         leaseTtlMs: config.leaseTtlMs,
         heartbeatMs: config.heartbeatMs,
         reaperIntervalMs: config.reaperIntervalMs,
+        orphanGraceMs: config.orphanGraceMs,
+        workerStaleMs: config.workerStaleMs,
         dataFile: config.dataFile,
       },
       endpoints: [
@@ -61,8 +63,9 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
         'POST /api/tasks            {input, quota}',
         'GET  /api/tasks',
         'GET  /api/tasks/:id',
-        'POST /api/claim            {workerId, concurrency?}',
+        'POST /api/claim            {workerId, concurrency?, workerPid?}',
         'POST /api/leases/:id/renew   {workerId, token}',
+        'POST /api/leases/:id/started {workerId, token, compilePid, workerPid?}',
         'POST /api/leases/:id/complete {workerId, token, ok, result?, error?}',
         'POST /api/leases/:id/ended    {workerId, token, reason?, signal?, exitCode?, note?}',
         'GET  /api/workers/:workerId/controls',
@@ -105,7 +108,7 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
   // POST /api/claim
   if (method === 'POST' && pathname === '/api/claim') {
     const body = await readJsonBody(req);
-    const outcome = service.claim(String(body?.workerId ?? ''), body?.concurrency);
+    const outcome = service.claim(String(body?.workerId ?? ''), body?.concurrency, body?.workerPid);
     if (!outcome) {
       res.writeHead(204);
       res.end();
@@ -135,8 +138,8 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
     return;
   }
 
-  // POST /api/leases/:id/renew | complete | ended
-  m = pathname.match(/^\/api\/leases\/([^/]+)\/(renew|complete|ended)$/);
+  // POST /api/leases/:id/renew | started | complete | ended
+  m = pathname.match(/^\/api\/leases\/([^/]+)\/(renew|started|complete|ended)$/);
   if (method === 'POST' && m) {
     const leaseId = decodeURIComponent(m[1]);
     const action = m[2];
@@ -146,6 +149,11 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
 
     if (action === 'renew') {
       const r = service.renew(leaseId, workerId, token);
+      sendJson(res, 200, { ok: true, ...r, serverTime: Date.now() });
+      return;
+    }
+    if (action === 'started') {
+      const r = service.markStarted(leaseId, workerId, token, body?.compilePid, body?.workerPid);
       sendJson(res, 200, { ok: true, ...r, serverTime: Date.now() });
       return;
     }
@@ -243,6 +251,9 @@ export function main(): void {
       if (n > 0) {
         console.log(`[reaper] 本轮发现 ${n} 个超时租约，已标记 expired 并下发取消`);
       }
+      for (const line of service.reapOrphans()) {
+        console.log(`[reaper] ${line}`);
+      }
     } catch (e) {
       console.error('[reaper] 扫描失败:', e);
     }
@@ -254,7 +265,7 @@ export function main(): void {
       `[server] 队列服务已启动 http://${config.host}:${config.port}`,
     );
     console.log(
-      `[server] 数据文件=${config.dataFile} 总额度=${config.capacity} 租约TTL=${config.leaseTtlMs}ms 续租间隔=${config.heartbeatMs}ms 扫描=${config.reaperIntervalMs}ms`,
+      `[server] 数据文件=${config.dataFile} 总额度=${config.capacity} 租约TTL=${config.leaseTtlMs}ms 续租间隔=${config.heartbeatMs}ms 扫描=${config.reaperIntervalMs}ms 孤儿宽限=${config.orphanGraceMs}ms`,
     );
     const s = service.stats();
     console.log(

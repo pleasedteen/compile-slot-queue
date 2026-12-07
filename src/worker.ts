@@ -4,6 +4,10 @@
  * 职责：
  *  - 轮询队列服务 /api/claim 领活（拉取式，多个 worker 天然竞争同一队列）；
  *  - 每个任务用子进程运行 dist/src/mock-compile.js（真实进程，可被信号结束）；
+ *  - 启动编译前先做迟到预检：租约剩余有效期不足安全余量的领活响应一律丢弃
+ *   （迟到的旧许可不得启动编译），并主动 /ended 让服务端立刻回收；
+ *  - 拉起子进程后立即 /started 登记编译 PID（服务端孤儿回收的依据）；
+ *    登记被拒（租约已失效）或到期前登记不上，都必须立刻杀掉该编译；
  *  - 按服务端建议间隔续租；网络不通（如队列服务重启）时只重试、不杀任务，
  *    只有收到 409/403/404（租约失效/被 fencing）才停止执行；
  *  - 轮询控制消息，收到 cancel-lease 后结束子进程：SIGTERM -> 宽限 -> SIGKILL，
@@ -16,6 +20,7 @@
  *   可在多个终端重复启动，各自有独立 workerId。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadWorkerConfig, type WorkerConfig } from './config';
 import { errText, sleep } from './util';
@@ -49,9 +54,13 @@ interface Execution {
   leaseId: string;
   token: string;
   epoch: number;
+  /** 租约绝对过期时间（来自 claim 响应，本地预检用） */
+  leaseExpiresAt: number;
   input: CompileInput;
   child: ChildProcess;
   startedAt: number;
+  /** 编译 PID 是否已成功登记到服务端（/started 闸门） */
+  startedRegistered: boolean;
   stdout: string;
   stderr: string;
   abortRequested: boolean;
@@ -64,6 +73,21 @@ interface Execution {
 
 const MOCK_SCRIPT = join(__dirname, 'mock-compile.js');
 const OUTPUT_CAP = 64 * 1024;
+/**
+ * 测试/观测钩子：设置后，worker 把每个编译子进程的退出事件以 JSON 行追加到该文件
+ * （mock-compile 自己也会写 start/exit 事件）。该文件位于队列账本（状态文件）之外，
+ * 集成测试用它独立验证新旧编译的实际启停顺序。
+ */
+const EVENT_LOG = process.env.MOCK_EVENT_LOG;
+
+function appendEvent(entry: Record<string, unknown>): void {
+  if (!EVENT_LOG) return;
+  try {
+    appendFileSync(EVENT_LOG, `${JSON.stringify(entry)}\n`);
+  } catch {
+    /* 观测通道失败不影响主流程 */
+  }
+}
 
 async function main(): Promise<void> {
   const cfg = loadWorkerConfig();
@@ -71,6 +95,8 @@ async function main(): Promise<void> {
   const active = new Map<string, Execution>();
   let stopping = false;
   let tickBusy = false;
+  // 一次性测试钩子：延迟处理下一次领活响应（模拟响应迟到/丢失后补投）
+  let claimResponseDelayMs = cfg.claimResponseDelayMs;
 
   log(
     `启动 server=${cfg.serverUrl} concurrency=${cfg.concurrency} poll=${cfg.pollMs}ms killGrace=${cfg.killGraceMs}ms mock=${MOCK_SCRIPT}`,
@@ -132,6 +158,27 @@ async function main(): Promise<void> {
 
   function startExecution(claim: ClaimResponse): void {
     const { task, lease } = claim;
+
+    // 迟到的领活响应（例如被补投的旧许可）：租约剩余有效期已不足安全余量，
+    // 说明服务端很可能已判定超时甚至回收。绝不启动编译，改为立刻用当次 token
+    // 主动确认结束，让服务端马上回收占用、任务尽快被重新派发。
+    const remainMs = lease.expiresAt - Date.now();
+    if (remainMs <= cfg.startSafetyMs) {
+      log(
+        `领活响应迟到：任务 ${task.id} 租约 ${lease.id} 仅剩 ${remainMs}ms 有效期（安全余量 ${cfg.startSafetyMs}ms），` +
+          `不启动编译，主动确认结束以释放占用`,
+      );
+      void postTerminal(`/api/leases/${encodeURIComponent(lease.id)}/ended`, {
+        workerId: cfg.workerId,
+        token: lease.token,
+        reason: 'claim-response-too-late',
+        note: `worker 在剩余 ${remainMs}ms 时收到迟到的领活响应，未启动编译`,
+      })
+        .then((r) => log(`迟到许可的结束确认已送达 lease=${lease.id} status=${r.status}`))
+        .catch((e) => log(`迟到许可的结束确认失败 lease=${lease.id}: ${errText(e)}`));
+      return;
+    }
+
     const input = task.input ?? {};
     const child = spawn(process.execPath, [MOCK_SCRIPT], {
       cwd: __dirname,
@@ -150,9 +197,11 @@ async function main(): Promise<void> {
       leaseId: lease.id,
       token: lease.token,
       epoch: lease.epoch,
+      leaseExpiresAt: lease.expiresAt,
       input,
       child,
       startedAt: Date.now(),
+      startedRegistered: false,
       stdout: '',
       stderr: '',
       abortRequested: false,
@@ -173,6 +222,18 @@ async function main(): Promise<void> {
       log(`子进程启动失败 task=${task.id}: ${errText(e)}`);
     });
     child.on('close', (code, signal) => {
+      // 账本之外的独立观测：编译进程真实退出（含被 SIGKILL，mock 自己写不了）
+      appendEvent({
+        t: Date.now(),
+        src: 'worker',
+        event: 'exit',
+        workerId: cfg.workerId,
+        taskId: ex.taskId,
+        epoch: ex.epoch,
+        pid: ex.child.pid,
+        code,
+        signal,
+      });
       void handleChildClose(ex, code, signal);
     });
 
@@ -188,6 +249,52 @@ async function main(): Promise<void> {
         (claim.yielded ? ` （队首 ${claim.headId} 让行，其已用 ${claim.headYieldCount} 次许可）` : '') +
         (stallMs > 0 ? ` （测试钩子：暂停续租 ${stallMs}ms）` : ''),
     );
+
+    // /started 闸门：把编译 PID 登记到服务端。登记不上（租约被 fencing /
+    // 网络持续到租约临近到期都不通）就必须杀掉这个编译 —— 服务端只按
+    // “登记过的 PID”判定旧编译是否还在跑，未登记的编译不得存活到租约到期后。
+    void registerStarted(ex);
+  }
+
+  /** 把编译子进程 PID 登记到服务端；失败按 fencing 处理并结束该编译 */
+  async function registerStarted(ex: Execution): Promise<void> {
+    const deadline = ex.leaseExpiresAt - Math.max(300, cfg.startSafetyMs);
+    for (let attempt = 1; ; attempt += 1) {
+      if (stopping || ex.abortRequested || ex.deliveryStarted) return;
+      try {
+        const r = await httpCall('POST', `/api/leases/${encodeURIComponent(ex.leaseId)}/started`, {
+          workerId: cfg.workerId,
+          token: ex.token,
+          compilePid: ex.child.pid,
+          workerPid: process.pid,
+        });
+        if (r.status === 200) {
+          ex.startedRegistered = true;
+          if (cfg.verbose) log(`编译启动已登记 task=${ex.taskId} lease=${ex.leaseId} pid=${ex.child.pid}`);
+          return;
+        }
+        const code = r.json?.error?.code ?? `HTTP_${r.status}`;
+        if (r.status === 409 || r.status === 403 || r.status === 404) {
+          // 租约已失效/被回收/被接手：这个许可不再有效，刚启动的编译必须立刻结束
+          log(`编译启动登记被拒（${code}）task=${ex.taskId} lease=${ex.leaseId}，立即结束该编译`);
+          abortExecution(ex, `started-rejected-${code}`);
+          return;
+        }
+        log(`编译启动登记异常 status=${r.status} code=${code}，第 ${attempt} 次重试`);
+      } catch (e) {
+        if (attempt === 1 || attempt % 5 === 0) {
+          log(`编译启动登记网络失败（${errText(e)}），继续重试`);
+        }
+      }
+      if (Date.now() > deadline) {
+        // 租约临近到期仍登记不上：服务端将把本租约判超时，而未登记的编译
+        // 不允许活过租约到期（否则服务端回收时无法确认它是否退出）
+        log(`编译启动登记在租约到期前未完成 task=${ex.taskId}，按闸门结束该编译`);
+        abortExecution(ex, 'started-registration-timeout');
+        return;
+      }
+      await sleep(150);
+    }
   }
 
   async function renewOnce(ex: Execution, hbMs: number): Promise<void> {
@@ -369,7 +476,11 @@ async function main(): Promise<void> {
   async function claimOnce(): Promise<void> {
     let r;
     try {
-      r = await httpCall('POST', '/api/claim', { workerId: cfg.workerId, concurrency: cfg.concurrency });
+      r = await httpCall('POST', '/api/claim', {
+        workerId: cfg.workerId,
+        concurrency: cfg.concurrency,
+        workerPid: process.pid,
+      });
     } catch (e) {
       if (!stopping) log(`领取任务失败（${errText(e)}），将重试`);
       return;
@@ -378,6 +489,13 @@ async function main(): Promise<void> {
     if (r.status !== 200) {
       log(`claim 异常 status=${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
       return;
+    }
+    if (claimResponseDelayMs > 0) {
+      const d = claimResponseDelayMs;
+      claimResponseDelayMs = 0; // 一次性：只延迟下一次领活响应
+      log(`测试钩子：将领活响应延迟 ${d}ms 再处理（模拟响应迟到/丢失后补投）`);
+      await sleep(d);
+      if (stopping) return;
     }
     startExecution(r.json as ClaimResponse);
   }

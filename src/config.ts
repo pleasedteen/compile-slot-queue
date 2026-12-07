@@ -12,8 +12,18 @@ export interface ServerConfig {
   heartbeatMs: number;
   /** 超时扫描间隔（毫秒） */
   reaperIntervalMs: number;
-  /** 工作进程结束卡住子进程时 SIGTERM -> SIGKILL 的宽限（毫秒） */
+  /** 工作进程结束卡住子进程时 SIGTERM -> SIGKILL 的宽限（毫秒）；服务端代为终止孤儿编译时也用同一宽限 */
   killGraceMs: number;
+  /**
+   * 租约过期后的孤儿宽限（毫秒）：宽限内等原 worker 自己结束编译并确认；
+   * 超过宽限仍未确认，服务端才按 PID 探测/代为终止并回收占用。
+   */
+  orphanGraceMs: number;
+  /**
+   * worker 僵硬上限（毫秒）：过期超过该时长且编译仍在跑，即使 worker 进程
+   * 还活着也视为已失去响应，由服务端代为终止编译并回收（兜底防泄漏）。
+   */
+  workerStaleMs: number;
 }
 
 function intFromEnvOrArg(
@@ -66,6 +76,8 @@ export function loadServerConfig(argv: string[] = process.argv): ServerConfig {
       250,
     ),
     killGraceMs: intFromEnvOrArg(args, '--kill-grace-ms', 'QUEUE_KILL_GRACE_MS', 800),
+    orphanGraceMs: intFromEnvOrArg(args, '--orphan-grace-ms', 'QUEUE_ORPHAN_GRACE_MS', 3000),
+    workerStaleMs: intFromEnvOrArg(args, '--worker-stale-ms', 'QUEUE_WORKER_STALE_MS', 15_000),
   };
   if (cfg.heartbeatMs >= cfg.leaseTtlMs) {
     throw new Error('heartbeat-ms 必须小于 lease-ttl-ms，否则租约来不及续租');
@@ -81,6 +93,13 @@ export interface WorkerConfig {
   pollMs: number;
   killGraceMs: number;
   verbose: boolean;
+  /**
+   * 测试钩子（一次性）：把下一次成功的领活响应延迟这么多毫秒再处理，
+   * 模拟“领活响应迟到/丢失后又被补投”。处理过一次后自动归零。
+   */
+  claimResponseDelayMs: number;
+  /** 启动编译前的安全余量：租约剩余有效期不足该值时不启动编译（迟到的许可不得启动） */
+  startSafetyMs: number;
 }
 
 export function loadWorkerConfig(argv: string[] = process.argv): WorkerConfig {
@@ -90,18 +109,18 @@ export function loadWorkerConfig(argv: string[] = process.argv): WorkerConfig {
     if (i !== -1 && args[i + 1] !== undefined) return args[i + 1];
     return process.env[envName] ?? fallback;
   };
-  const getInt = (flag: string, envName: string, fallback: number): number => {
+  const getInt = (flag: string, envName: string, fallback: number, min = 1): number => {
     const i = args.indexOf(flag);
     if (i !== -1 && args[i + 1] !== undefined) {
       const v = Number(args[i + 1]);
-      if (Number.isInteger(v) && v > 0) return v;
-      throw new Error(`参数 ${flag} 需要正整数`);
+      if (Number.isInteger(v) && v >= min) return v;
+      throw new Error(`参数 ${flag} 需要 >= ${min} 的整数`);
     }
     const envV = process.env[envName];
     if (envV !== undefined && envV !== '') {
       const v = Number(envV);
-      if (Number.isInteger(v) && v > 0) return v;
-      throw new Error(`环境变量 ${envName} 需要正整数`);
+      if (Number.isInteger(v) && v >= min) return v;
+      throw new Error(`环境变量 ${envName} 需要 >= ${min} 的整数`);
     }
     return fallback;
   };
@@ -114,5 +133,7 @@ export function loadWorkerConfig(argv: string[] = process.argv): WorkerConfig {
     pollMs: getInt('--poll-ms', 'QUEUE_POLL_MS', 200),
     killGraceMs: getInt('--kill-grace-ms', 'QUEUE_KILL_GRACE_MS', 800),
     verbose: args.includes('--verbose') || process.env.QUEUE_WORKER_VERBOSE === '1',
+    claimResponseDelayMs: getInt('--claim-response-delay-ms', 'QUEUE_WORKER_CLAIM_DELAY_MS', 0, 0),
+    startSafetyMs: getInt('--start-safety-ms', 'QUEUE_WORKER_START_SAFETY_MS', 500, 0),
   };
 }
