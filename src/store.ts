@@ -23,7 +23,7 @@ import { dirname } from 'node:path';
 import type { PersistentState } from './types';
 
 export function freshState(): PersistentState {
-  return { version: 1, nextSeq: 0, tasks: {}, workers: {}, controls: [] };
+  return { version: 1, nextSeq: 0, tasks: {}, workers: {}, controls: [], events: [] };
 }
 
 export class StateStore {
@@ -101,5 +101,7 @@ function normalize(s: Partial<PersistentState> | null | undefined): PersistentSt
     tasks: (s.tasks as PersistentState['tasks']) ?? {},
     workers: (s.workers as PersistentState['workers']) ?? {},
     controls: Array.isArray(s.controls) ? (s.controls as PersistentState['controls']) : [],
+    // 旧版本状态文件没有 events 字段：按空时间线恢复，之后的事件正常追加
+    events: Array.isArray(s.events) ? (s.events as PersistentState['events']) : [],
   };
 }

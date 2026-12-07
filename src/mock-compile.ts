@@ -52,6 +52,21 @@ function emitEnvelopeAndExit(
   setTimeout(() => process.exit(exitCode), 2000).unref();
 }
 
+/**
+ * 发出启停信号行（worker 采集为时间线的“实际启动/实际退出”证据）。
+ * 行格式：MOCK_EVENT {"type":"...","ts":<epoch ms>,...}
+ *  - compile-started：进程真正开始执行模拟编译时立即发出；
+ *  - compile-stopping：收到信号或自然运行结束、即将退出前发出（SIGKILL 无法
+ *    捕获时该行可能缺失，worker 以 close 事件作为实际退出的最终证据）。
+ */
+function emitEvent(type: 'compile-started' | 'compile-stopping', extra?: Record<string, unknown>): void {
+  try {
+    process.stdout.write(`MOCK_EVENT ${JSON.stringify({ type, ts: Date.now(), pid: process.pid, ...(extra ?? {}) })}\n`);
+  } catch {
+    /* 管道已关闭等极端情况：忽略，worker 还有 close 兜底证据 */
+  }
+}
+
 function main(): void {
   const input = parseInput();
   const attempt = Number(process.env.MOCK_ATTEMPT ?? '1') || 1;
@@ -78,6 +93,8 @@ function main(): void {
   log(
     `start mode=${spec.mode} durationMs=${spec.durationMs} ignoreTerm=${spec.ignoreTerm} memoryMb=${input.memoryMb ?? '-'}`,
   );
+  // 实际启动信号：worker 据此上报 compile-started（与派发时间区分，排查“派了没跑”）
+  emitEvent('compile-started', { mode: spec.mode });
 
   process.on('SIGTERM', () => {
     log('received SIGTERM');
@@ -86,10 +103,12 @@ function main(): void {
       return; // 不退出：模拟不可中断的卡死编译
     }
     log('terminating on SIGTERM');
+    emitEvent('compile-stopping', { signal: 'SIGTERM' });
     process.exit(143);
   });
   process.on('SIGINT', () => {
     log('received SIGINT, exiting');
+    emitEvent('compile-stopping', { signal: 'SIGINT' });
     process.exit(130);
   });
 
@@ -108,6 +127,7 @@ function main(): void {
         childPid: process.pid,
         memoryMb: input.memoryMb,
       };
+      emitEvent('compile-stopping', { reason: 'hang-timeout' });
       emitEnvelopeAndExit({ ok: true, result }, 0);
       return;
     }
@@ -117,6 +137,7 @@ function main(): void {
     if (spec.mode === 'fail') {
       const errMsg = spec.message ?? `mock compile "${name}" failed at attempt ${attempt}`;
       console.error(`[mock ${name}#attempt${attempt}] ERROR ${errMsg}`);
+      emitEvent('compile-stopping', { reason: 'compile-failed' });
       emitEnvelopeAndExit({ ok: false, error: errMsg }, 1);
       return;
     }
@@ -132,6 +153,7 @@ function main(): void {
       memoryMb: input.memoryMb ?? null,
     };
     log(`done: ${result.output}`);
+    emitEvent('compile-stopping', { reason: 'natural-exit' });
     emitEnvelopeAndExit({ ok: true, result }, 0);
   };
 

@@ -61,10 +61,12 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
         'POST /api/tasks            {input, quota}',
         'GET  /api/tasks',
         'GET  /api/tasks/:id',
+        'GET  /api/tasks/:id/timeline',
         'POST /api/claim            {workerId, concurrency?}',
         'POST /api/leases/:id/renew   {workerId, token}',
         'POST /api/leases/:id/complete {workerId, token, ok, result?, error?}',
         'POST /api/leases/:id/ended    {workerId, token, reason?, signal?, exitCode?, note?}',
+        'POST /api/leases/:id/events   {workerId, token, type, occurredAt, detail?}',
         'GET  /api/workers/:workerId/controls',
       ],
     });
@@ -102,6 +104,13 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
     return;
   }
 
+  // GET /api/tasks/:id/timeline —— 按任务查询队列时间线（派发/实际启动/实际退出/结果接收）
+  m = pathname.match(/^\/api\/tasks\/([^/]+)\/timeline$/);
+  if (method === 'GET' && m) {
+    sendJson(res, 200, { timeline: service.timeline(decodeURIComponent(m[1])) });
+    return;
+  }
+
   // POST /api/claim
   if (method === 'POST' && pathname === '/api/claim') {
     const body = await readJsonBody(req);
@@ -135,8 +144,8 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
     return;
   }
 
-  // POST /api/leases/:id/renew | complete | ended
-  m = pathname.match(/^\/api\/leases\/([^/]+)\/(renew|complete|ended)$/);
+  // POST /api/leases/:id/renew | complete | ended | events
+  m = pathname.match(/^\/api\/leases\/([^/]+)\/(renew|complete|ended|events)$/);
   if (method === 'POST' && m) {
     const leaseId = decodeURIComponent(m[1]);
     const action = m[2];
@@ -144,6 +153,17 @@ async function handleRequest(api: JsonApi, req: IncomingMessage, res: ServerResp
     const workerId = String(body?.workerId ?? '');
     const token = String(body?.token ?? '');
 
+    if (action === 'events') {
+      // worker 上报编译实际启停观测；仅记录事实，不触碰租约状态/额度
+      const r = service.recordObservation(leaseId, workerId, token, {
+        eventId: body?.eventId,
+        type: body?.type,
+        occurredAt: body?.occurredAt,
+        detail: body?.detail,
+      });
+      sendJson(res, 200, { ok: true, ...r, serverTime: Date.now() });
+      return;
+    }
     if (action === 'renew') {
       const r = service.renew(leaseId, workerId, token);
       sendJson(res, 200, { ok: true, ...r, serverTime: Date.now() });

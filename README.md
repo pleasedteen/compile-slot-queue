@@ -10,8 +10,9 @@
 - worker 可续租；租约超时后任务可由其他进程**接手重跑**；结果只接受**仍有效的当次租约令牌**（fencing）；
 - 配额记账把“已超时但旧执行尚未确认结束”的额度仍计入占用，**确认旧执行真正结束后才回收额度**，任意时刻在跑任务额度之和不超过上限；
 - 单独重启队列服务时，租约仍有效的执行不受影响，服务恢复后可继续提交结果；已确认完成的任务重启后仍可查、不会重复派发；
-- 内置**本地模拟编译任务**（可模拟正常编译、失败、卡死且忽略 SIGTERM、按执行纪元切换行为）；
-- 一条命令运行的集成测试约 **30 秒、54 项断言全部通过**，覆盖额度让行、超时接手、队列服务重启与租约 fencing。
+- **任务时间线**：按任务查询每个执行纪元的派发、编译实际启动、实际退出、结果接收时间；已派发但没有实际启动证据时显示“待确认”；断连期间的观测在恢复后 2 秒内补齐，重送/乱序事件归到原租约且每个实际事件只显示一次；
+- 内置**本地模拟编译任务**（可模拟正常编译、失败、卡死且忽略 SIGTERM、按执行纪元切换行为，并实际发出启停信号供时间线核对）；
+- 一条命令运行的集成测试约 **36 秒、95 项断言全部通过**，覆盖额度让行、超时接手、队列服务重启、租约 fencing 与时间线事件语义。
 
 ---
 
@@ -23,14 +24,14 @@
 ├── tsconfig.json
 ├── README.md
 ├── src/
-│   ├── types.ts            # 领域模型：Task / Lease / Control / Stats 与常量 MAX_YIELDS_PER_HEAD=2
+│   ├── types.ts            # 领域模型：Task / Lease / Control / TaskEvent / Stats 与常量 MAX_YIELDS_PER_HEAD=2
 │   ├── config.ts           # 服务端/worker 配置（CLI 参数 + QUEUE_* 环境变量）
 │   ├── store.ts            # 本地文件持久化（临时文件 + fsync + rename 原子落盘）
-│   ├── queue.ts            # 核心：调度/让行算法、租约、fencing、配额记账、reaper
+│   ├── queue.ts            # 核心：调度/让行算法、租约、fencing、配额记账、reaper、时间线事件
 │   ├── server.ts           # HTTP API 服务 + 超时扫描定时器 + 优雅退出
-│   ├── worker.ts           # 独立工作进程：拉活、续租、控制通道、子进程监管、结果上报
-│   ├── mock-compile.ts     # 本地模拟编译任务（worker 的子进程）
-│   ├── cli.ts              # 提交/状态/结果/列表/统计/等待 命令行客户端
+│   ├── worker.ts           # 独立工作进程：拉活、续租、控制通道、子进程监管、结果上报、事件补送
+│   ├── mock-compile.ts     # 本地模拟编译任务（worker 的子进程，发出 MOCK_EVENT 启停信号）
+│   ├── cli.ts              # 提交/状态/时间线/结果/列表/统计/等待 命令行客户端
 │   └── util.ts
 ├── test/
 │   └── integration.ts      # 端到端集成测试（自己拉起服务与 worker，四场景）
@@ -133,10 +134,50 @@ curl -s -X POST http://127.0.0.1:4100/api/tasks \
 ```bash
 node dist/src/cli.js list                 # 全队列表格：ID/SEQ/额度/状态/让行/纪元/worker
 node dist/src/cli.js status T1             # 单个任务完整状态（含租约历史、让行次数）
+node dist/src/cli.js timeline T1           # 按任务查时间线（见下）
 node dist/src/cli.js result T1             # 只看最终结果 JSON（失败时打印 error，退出码 2）
 node dist/src/cli.js stats                # 额度占用、各状态计数、在线 worker 槽位
 node dist/src/cli.js wait T1 --timeout-ms 60000   # 阻塞到终态
 ```
+
+### 排查编译卡点：`timeline` 时间线
+
+`timeline <任务ID>` 逐个执行纪元（epoch）列出四个关键时间点，专门回答“任务到底卡在哪一步”：
+
+```bash
+node dist/src/cli.js timeline T1
+node dist/src/cli.js timeline T1 --json   # 机器可读结构（含全部事件与 recordedAt）
+```
+
+文本输出示例：
+
+```
+任务 T1  (seq=1)  状态: 已成功  额度: 1
+
+执行纪元 #1  worker=worker-1 租约=completed  leaseId=lease_xxx
+  派发时间      : 16:38:13.398  (+0.000s)  服务端派发租约
+  实际启动      : 16:38:13.421  (+0.023s)  模拟编译启动信号
+  实际退出      : 16:38:14.024  (+0.626s)  子进程 close 证据
+  结果接收      : 16:38:14.034  (+0.636s)  服务端接受结果
+  事件明细（每个实际事件仅一条，按发生时间排序）:
+    - 16:38:13.398 (+0.000s) 派发 [server]
+    - 16:38:13.421 (+0.023s) 编译实际启动 [worker:worker-1]
+    - 16:38:14.024 (+0.626s) 编译实际退出 [worker:worker-1]
+    - 16:38:14.034 (+0.636s) 结果接收 [server]
+```
+
+语义要点：
+
+- **派发时间**来自服务端租约创建；**实际启动 / 实际退出**来自 worker 采集的模拟编译
+  `MOCK_EVENT` 启停信号（退出以子进程 `close` 为最终证据，SIGKILL 也能记录）；
+  **结果接收**来自服务端 fencing 校验通过的时刻；
+- 任务**已派发但还没有实际启动证据**时，对应时间点显示 **`待确认`**（不是猜测的时间）；
+- 断连期间 worker 与编译照常运行，事件在本地暂存；与就绪服务恢复连通后，积压事件
+  **在 2 秒内补到时间线**（事件明细会标注“晚到 X.XXs”）；
+- 即使队列服务重启、事件重送或乱序到达，每条事件都按**确定性 id 归到原租约**且**只显示一次**，
+  展示顺序按事件实际发生时间 `occurredAt` 还原；
+- 迟到的观测记录**只记事实**：不会让过期结果被接收（另有“结果被拒”行），也不会提前释放
+  尚未确认结束的执行额度。
 
 `status` 输出示例（让行与租约历史是排查调度/接手的关键）：
 
@@ -181,6 +222,11 @@ npm run demo
 | `attempts` | object | 无 | 按执行纪元覆盖行为，key 为 `"1"`/`"2"`…，用于确定性构造“第一次卡死、接手后成功” |
 | `stallHeartbeatMs` | number | 无 | **测试钩子（worker 侧）**：领取后暂停续租这么多毫秒，模拟 worker 无法续租 |
 | `workerExitAfterEnded` | boolean | 无 | **测试/运维钩子（worker 侧）**：旧 worker 确认结束旧执行后自行退出，便于由全新进程接手 |
+
+> 模拟编译在 stdout 额外输出两类机器可读信号行（worker 采集为时间线证据，见第 3 节 `timeline`）：
+> 启动时 `MOCK_EVENT {"type":"compile-started","ts":...}`，自然退出/收到终止信号前
+> `MOCK_EVENT {"type":"compile-stopping","ts":...}`；被 SIGKILL 等无法捕获时停止信号可能缺失，
+> worker 以子进程 `close` 事件作为“实际退出”的最终兜底证据。
 
 示例 `examples/tasks/stuck-takeover.json`：
 
@@ -293,8 +339,11 @@ claim 派发 ──> active（worker 周期性 renew 延长 expiresAt）
 - **服务短暂重启期间，worker 与编译子进程继续运行**：续租/上报遇到网络错误只重试、不杀任务；
   只要租约绝对过期时间未到（TTL 通常远大于重启耗时），服务恢复后续租成功，
   同一条 epoch 租约的结果可正常提交（集成测试场景 3 用 6s 编译 + 8s TTL 验证）；
-- 已 `succeeded/failed` 的任务不会再进入调度集合；重启后结果与租约历史完整可查、不会重派
-  （场景 3 在任务完成后再重启一次并等待 1.5s 验证）。
+- **断连期间的时间线事件不丢**：worker 把编译实际启停观测暂存在本地队列，服务恢复连通后
+  并发补送（失败 100ms 重试、单请求 700ms 超时不互相阻塞），2 秒内补齐到时间线，
+  服务端按确定性事件 id 幂等去重并归到原租约（集成测试场景 5 实测约 0.2s）；
+- 已 `succeeded/failed` 的任务不会再进入调度集合；重启后结果、租约历史与时间线事件完整可查、
+  不会重派（场景 3 在任务完成后再重启一次并等待 1.5s 验证）。
 
 ---
 
@@ -310,10 +359,12 @@ claim 派发 ──> active（worker 周期性 renew 延长 expiresAt）
 | `POST /api/tasks` | 提交任务：`{ "input": {...}, "quota": <正整数> }`；quota > capacity 返回 400 |
 | `GET /api/tasks` | 全部任务（按 seq） |
 | `GET /api/tasks/:id` | 任务详情（租约历史不含 token） |
+| `GET /api/tasks/:id/timeline` | 任务时间线：按纪元给出派发/实际启动/实际退出/结果接收时间（缺证据为 null） |
 | `POST /api/claim` | worker 拉活：`{ "workerId": "...", "concurrency": 1 }`；无活返回 `204`；有活返回任务 + 租约（含 token、`heartbeatMs`）及是否发生让行 |
 | `POST /api/leases/:id/renew` | 续租：`{workerId, token}` |
 | `POST /api/leases/:id/complete` | 提交结果：`{workerId, token, ok, result?, error?}` |
 | `POST /api/leases/:id/ended` | 旧执行结束确认：`{workerId, token, reason?, signal?, exitCode?, note?}`（幂等） |
+| `POST /api/leases/:id/events` | 上报时间线观测：`{workerId, token, type:"compile-started"\|"compile-exited", occurredAt, detail?}`；按 (租约,类型) 幂等去重，重送返回 `duplicate:true`，不改租约状态/额度 |
 | `GET /api/workers/:workerId/controls` | worker 取走控制消息（如 `cancel-lease`），取走即删 |
 
 错误响应统一为 `{ "error": { "code": "...", "message": "..." } }`，
@@ -337,11 +388,11 @@ npm test
 当前结果（本机连续多次运行）：
 
 ```
-结果: 54 通过 / 0 失败，总耗时 29.2s（要求 80 秒内）
+结果: 95 通过 / 0 失败，总耗时 35.6s（要求 80 秒内）
 全部场景断言通过 ✅
 ```
 
-四个场景与覆盖点：
+五个场景与覆盖点：
 
 1. **额度让行 + 重启持久化**（17 项）：C=4，`A(q2,9s)` 占额后提交队首 `H(q3)` 与
    `L/M(q1)`，断言 H 的让行次数依次为 0→1→2、峰值 `heldQuota=4`；**中途 SIGTERM 重启服务**
@@ -358,6 +409,19 @@ npm test
 4. **fencing + CLI**（14 项）：harness 亲自领活，错令牌 `403`、错 worker `403`、
    过期后正确令牌提交结果 `409 LEASE_EXPIRED`；结束确认后真实 worker 以 epoch2 完成；
    并用子进程方式跑 `cli submit/status/result/list/stats` 全链路断言。
+5. **任务时间线 + 事件语义**（41 项）：
+   - **待确认**：harness 领活但不启动编译，`timeline` 只有派发时间、启动/退出/结果接收均为
+     `待确认`；补一条启动观测后启动有时间、退出仍待确认；CLI 文本与 `--json` 双路断言；
+   - **模拟信号核对**：用模拟编译实际发出的 `MOCK_EVENT` 启停信号时间，与时间线展示值比对
+     （容差 1.5s），并断言 派发 ≤ 启动 ≤ 退出 ≤ 结果接收；
+   - **断连补送**：执行中停掉队列服务约 1.7s（编译在窗口内退出、worker 持续运行），恢复后断言
+     四类事件在 **2 秒内补齐**（实测约 0.2s）、归属原 epoch1 租约、无重复、晚到观测记录正确；
+     再次重启验证事件持久化；
+   - **乱序/重送**：先发退出再发启动，展示仍按发生时间还原；重复 POST 返回 `duplicate=true`
+     且不新增；重启后事件仍唯一并归属原租约；
+   - **fencing 不被观测绕过**：过期租约的迟到观测可记录，但额度仍占（`held=capacity`）、
+     迟到结果仍 `409` 拒绝并记“结果被拒”，只有 `ended` 才释放额度；
+   - 观测接口同样校验令牌（错令牌 `403`）、拒绝非法事件类型（`400`）。
 
 测试内置 75s 全局看门狗与“整套 < 80s”元断言；单条等待均有超时，不会无限挂起。
 

@@ -67,9 +67,105 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-function fmtTime(ts?: number): string {
+function fmtTime(ts?: number | null): string {
   if (!ts) return '-';
   return new Date(ts).toLocaleString('zh-CN', { hour12: false });
+}
+
+/** HH:MM:SS.mmm 格式，便于在同一时间线里比对毫秒级先后 */
+function fmtClock(ts: number | null | undefined): string {
+  if (ts === null || ts === undefined) return '待确认';
+  const d = new Date(ts);
+  const p = (n: number, l = 2) => String(n).padStart(l, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+/** 相对基准的毫秒偏移，如 +0.000s / +1.234s；无值时显示待确认 */
+function fmtOffset(ts: number | null | undefined, base: number): string {
+  if (ts === null || ts === undefined) return '待确认';
+  const delta = (ts - base) / 1000;
+  const sign = delta > 0 ? '+' : '';
+  return `${sign}${delta.toFixed(3)}s`;
+}
+
+interface LeaseTimelineLike {
+  leaseId: string;
+  epoch: number;
+  workerId: string;
+  leaseStatus: string;
+  dispatchedAt: number;
+  startedAt: number | null;
+  exitedAt: number | null;
+  resultAcceptedAt: number | null;
+  resultRejectedAt: number | null;
+  events: Array<{ id: string; type: string; occurredAt: number; recordedAt: number; source: string }>;
+}
+
+interface TimelineLike {
+  taskId: string;
+  seq: number;
+  status: string;
+  quota: number;
+  serverTime: number;
+  leases: LeaseTimelineLike[];
+  events: Array<{ id: string; type: string; occurredAt: number; recordedAt: number; source: string; leaseId: string; epoch: number }>;
+}
+
+const EVENT_LABELS: Record<string, string> = {
+  dispatched: '派发',
+  'compile-started': '编译实际启动',
+  'compile-exited': '编译实际退出',
+  'result-accepted': '结果接收',
+  'result-rejected': '结果被拒',
+};
+
+function printTimeline(tl: TimelineLike, asJson: boolean): void {
+  if (asJson) {
+    console.log(JSON.stringify(tl, null, 2));
+    return;
+  }
+  const statusText: Record<string, string> = {
+    queued: '排队中',
+    running: '执行中',
+    succeeded: '已成功',
+    failed: '已失败',
+  };
+  console.log(`任务 ${tl.taskId}  (seq=${tl.seq})  状态: ${statusText[tl.status] ?? tl.status}  额度: ${tl.quota}`);
+  if (tl.leases.length === 0) {
+    console.log('  （尚未派发：无租约、无时间线）');
+    return;
+  }
+  for (const l of tl.leases) {
+    const base = l.dispatchedAt;
+    console.log('');
+    console.log(
+      `执行纪元 #${l.epoch}  worker=${l.workerId} 租约=${l.leaseStatus}  leaseId=${l.leaseId}`,
+    );
+    const rows: Array<[string, number | null, string]> = [
+      ['派发时间      ', l.dispatchedAt, '服务端派发租约'],
+      ['实际启动      ', l.startedAt, '模拟编译启动信号'],
+      ['实际退出      ', l.exitedAt, '子进程 close 证据'],
+      ['结果接收      ', l.resultAcceptedAt, '服务端接受结果'],
+    ];
+    for (const [label, ts, note] of rows) {
+      const pending = ts === null ? '  << 待确认' : '';
+      console.log(`  ${label}: ${fmtClock(ts)}  (${fmtOffset(ts, base)})  ${note}${pending}`);
+    }
+    if (l.resultRejectedAt !== null) {
+      console.log(
+        `  结果被拒      : ${fmtClock(l.resultRejectedAt)}  (${fmtOffset(l.resultRejectedAt, base)})  迟到/失效结果未被接收`,
+      );
+    }
+    // 事件明细：按实际发生时间排序（乱序到达也已还原），标注晚到的观测
+    console.log('  事件明细（每个实际事件仅一条，按发生时间排序）:');
+    for (const e of l.events) {
+      const lag = e.recordedAt - e.occurredAt;
+      const late = lag > 500 ? `  晚到${(lag / 1000).toFixed(2)}s` : '';
+      console.log(
+        `    - ${fmtClock(e.occurredAt)} (${fmtOffset(e.occurredAt, base)}) ${EVENT_LABELS[e.type] ?? e.type} [${e.source}]${late}`,
+      );
+    }
+  }
 }
 
 function printTask(t: PublicTask, asJson: boolean): void {
@@ -180,6 +276,21 @@ async function cmdResult(args: string[]): Promise<void> {
   }
 }
 
+async function cmdTimeline(args: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: { json: { type: 'boolean', default: false } },
+    strict: false,
+    allowPositionals: true,
+  });
+  const id = positionals[0];
+  if (!id) fail('用法: timeline <任务ID> [--json]');
+  const r = await api('GET', `/api/tasks/${encodeURIComponent(id)}/timeline`);
+  if (r.status === 404) fail(`任务不存在: ${id}`);
+  if (r.status !== 200) fail(`时间线查询失败: ${r.status} ${JSON.stringify(r.json?.error ?? '').slice(0, 200)}`);
+  printTimeline(r.json.timeline as TimelineLike, values.json === true);
+}
+
 async function cmdList(): Promise<void> {
   const r = await api('GET', '/api/tasks');
   if (r.status !== 200) fail(`列表查询失败: ${r.status}`);
@@ -254,6 +365,7 @@ async function main(): Promise<void> {
 用法:
   cli submit --quota <整数额度> (--input '<JSON>' | --input-file <path>) [--json]
   cli status <任务ID> [--json]
+  cli timeline <任务ID> [--json]   按任务查时间线：派发/实际启动/实际退出/结果接收（缺证据显示待确认）
   cli result <任务ID>
   cli list
   cli stats
@@ -268,6 +380,9 @@ async function main(): Promise<void> {
       break;
     case 'status':
       await cmdStatus(rest);
+      break;
+    case 'timeline':
+      await cmdTimeline(rest);
       break;
     case 'result':
       await cmdResult(rest);

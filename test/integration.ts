@@ -293,6 +293,12 @@ async function getTask(url: string, id: string): Promise<any> {
   return r.json.task;
 }
 
+async function getTimeline(url: string, id: string): Promise<any> {
+  const r = await api(url, 'GET', `/api/tasks/${encodeURIComponent(id)}/timeline`);
+  if (r.status !== 200) throw new Error(`时间线查询失败 ${id}: ${r.status}`);
+  return r.json.timeline;
+}
+
 async function waitTaskStatus(url: string, id: string, status: string, timeout = 12_000): Promise<any> {
   return waitFor(
     `任务 ${id} 到达 ${status}`,
@@ -716,6 +722,404 @@ async function scenarioFencingAndCli(root: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- 场景 5
+
+/** 从 worker 日志中提取模拟编译实际发出的 MOCK_EVENT 启停信号 */
+function extractMockEvents(logText: string): Array<{ type: string; ts: number; pid?: number }> {
+  const out: Array<{ type: string; ts: number; pid?: number }> = [];
+  for (const line of logText.split(/\r?\n/)) {
+    const idx = line.indexOf('MOCK_EVENT ');
+    if (idx < 0) continue;
+    try {
+      const ev = JSON.parse(line.slice(idx + 'MOCK_EVENT '.length));
+      if (ev && typeof ev.type === 'string' && typeof ev.ts === 'number') out.push(ev);
+    } catch {
+      /* 忽略无法解析的行 */
+    }
+  }
+  return out;
+}
+
+async function scenarioTimelineEvents(root: string): Promise<void> {
+  section('场景 5/5  任务时间线 CLI：派发/实际启动/实际退出/结果接收，断连补送、重启归并、乱序去重、fencing');
+  const dir = join(root, 's5-timeline');
+  mkdirSync(dir, { recursive: true });
+
+  // ---------- A. 待确认展示 + 观测事件归到原租约 ----------
+  const portA = await freePort();
+  const envA = new ServerEnv({
+    port: portA,
+    dataFile: join(dir, 'stateA.json'),
+    capacity: 2,
+    ttl: 4000,
+    heartbeat: 1000,
+    reaper: 150,
+  });
+  let workerA: Proc | null = null;
+  try {
+    await envA.start();
+
+    // A1：harness 自己领活但不启动任何编译 -> 已派发但没有实际启动证据
+    const PH = await submitTask(envA.url, { name: 'phantom-task', durationMs: 300 }, 1);
+    const claimPH = await api(envA.url, 'POST', '/api/claim', { workerId: 's5-harness', concurrency: 1 });
+    check('harness 领取幻影任务并获得租约', claimPH.status === 200 && claimPH.json.task.id === PH.id);
+    const phLeaseId = claimPH.json.lease.id as string;
+    const phToken = claimPH.json.lease.token as string;
+
+    const phTl = await getTimeline(envA.url, PH.id);
+    const phL = phTl.leases[0];
+    check(
+      '只派发未启动：时间线有派发时间，实际启动/退出/结果接收均为 null（待确认）',
+      typeof phL.dispatchedAt === 'number' &&
+        phL.startedAt === null &&
+        phL.exitedAt === null &&
+        phL.resultAcceptedAt === null,
+      JSON.stringify(phL),
+    );
+
+    const phCli = spawnSync(
+      process.execPath,
+      [CLI_JS, 'timeline', PH.id],
+      { cwd: ROOT, env: { ...process.env, QUEUE_URL: envA.url, NODE_NO_WARNINGS: '1' }, encoding: 'utf8', timeout: 10_000 },
+    );
+    check(
+      'CLI timeline 对未启动任务显示“待确认”',
+      phCli.status === 0 && phCli.stdout.includes('待确认') && phCli.stdout.includes(PH.id) && phCli.stdout.includes('派发时间'),
+      phCli.stdout.slice(0, 300),
+    );
+
+    // 补上一条实际启动观测后，启动时间不再是待确认，退出仍待确认
+    const obs = await api(envA.url, 'POST', `/api/leases/${phLeaseId}/events`, {
+      workerId: 's5-harness',
+      token: phToken,
+      type: 'compile-started',
+      occurredAt: Date.now(),
+      detail: { note: 'harness-simulated-start' },
+    });
+    check('compile-started 观测被接收', obs.status === 200 && obs.json.duplicate === false, `status=${obs.status}`);
+    const phTl2 = await getTimeline(envA.url, PH.id);
+    check(
+      '补观测后实际启动有时间、实际退出仍待确认',
+      typeof phTl2.leases[0].startedAt === 'number' && phTl2.leases[0].exitedAt === null,
+    );
+    const badType = await api(envA.url, 'POST', `/api/leases/${phLeaseId}/events`, {
+      workerId: 's5-harness',
+      token: phToken,
+      type: 'not-a-real-event',
+      occurredAt: Date.now(),
+    });
+    check('非法观测类型返回 400', badType.status === 400, `status=${badType.status}`);
+    const badTok = await api(envA.url, 'POST', `/api/leases/${phLeaseId}/events`, {
+      workerId: 's5-harness',
+      token: 'nope',
+      type: 'compile-exited',
+      occurredAt: Date.now(),
+    });
+    check('观测接口同样受租约令牌保护（错令牌 403）', badTok.status === 403, `status=${badTok.status}`);
+
+    // 结束这个租约，释放任务给真实 worker 跑完
+    const endPH = await api(envA.url, 'POST', `/api/leases/${phLeaseId}/ended`, {
+      workerId: 's5-harness',
+      token: phToken,
+      reason: 'harness-give-up',
+      exitCode: null,
+    });
+    check('幻影租约结束确认被接受并重新排队', endPH.status === 200 && endPH.json.requeued === true);
+
+    // A2：真实 worker（verbose 以便从日志核对模拟编译的启停信号）跑完，检查完整时间线
+    workerA = await startWorker(envA, 's5-w1', ['--verbose']);
+    const phDone = await waitTaskStatus(envA.url, PH.id, 'succeeded', 10_000);
+    check('幻影任务经真实 worker epoch2 成功', phDone.leases.length === 2 && phDone.result?.attempt === 2);
+
+    const tlDone = await getTimeline(envA.url, PH.id);
+    check('时间线按纪元给出 2 条租约', tlDone.leases.length === 2, `leases=${tlDone.leases.length}`);
+    const ep2 = tlDone.leases.find((l: any) => l.epoch === 2);
+    check(
+      'epoch2 四个时间点齐全：派发 < 实际启动 < 实际退出 < 结果接收',
+      typeof ep2.dispatchedAt === 'number' &&
+        typeof ep2.startedAt === 'number' &&
+        typeof ep2.exitedAt === 'number' &&
+        typeof ep2.resultAcceptedAt === 'number' &&
+        ep2.dispatchedAt <= ep2.startedAt &&
+        ep2.startedAt <= ep2.exitedAt &&
+        ep2.exitedAt <= ep2.resultAcceptedAt,
+      JSON.stringify({ d: ep2.dispatchedAt, s: ep2.startedAt, e: ep2.exitedAt, r: ep2.resultAcceptedAt }),
+    );
+
+    // 用模拟编译“实际发出的启停信号”核对展示时间（容差 1.5s，覆盖日志/管道延迟）
+    const mockEvs = extractMockEvents(getLog(workerA));
+    const mockStart = mockEvs.find((e) => e.type === 'compile-started');
+    const mockStop = mockEvs.filter((e) => e.type === 'compile-stopping').pop();
+    check(
+      '模拟编译确实发出启动信号，且时间线启动时间与信号时间吻合',
+      !!mockStart && Math.abs((ep2.startedAt as number) - mockStart.ts) < 1500,
+      `mock=${mockStart?.ts} tl=${ep2.startedAt}`,
+    );
+    check(
+      '模拟编译确实发出停止信号，且时间线退出时间与信号时间吻合',
+      !!mockStop && Math.abs((ep2.exitedAt as number) - mockStop.ts) < 1500,
+      `mock=${mockStop?.ts} tl=${ep2.exitedAt}`,
+    );
+
+    const allIdsA = tlDone.events.map((e: any) => e.id);
+    check('每个实际事件只显示一次：事件 id 全局唯一', new Set(allIdsA).size === allIdsA.length, `n=${allIdsA.length}`);
+
+    const cliTl = spawnSync(
+      process.execPath,
+      [CLI_JS, 'timeline', PH.id, '--json'],
+      { cwd: ROOT, env: { ...process.env, QUEUE_URL: envA.url, NODE_NO_WARNINGS: '1' }, encoding: 'utf8', timeout: 10_000 },
+    );
+    let cliTlJson: any = null;
+    try {
+      cliTlJson = JSON.parse(cliTl.stdout);
+    } catch {
+      /* 断言会失败 */
+    }
+    check('CLI timeline --json 输出结构化时间线（两纪元、四时间点）', cliTlJson?.leases?.length === 2 && typeof cliTlJson.leases[1].resultAcceptedAt === 'number', cliTl.stdout.slice(0, 200));
+    const cliTlText = spawnSync(
+      process.execPath,
+      [CLI_JS, 'timeline', PH.id],
+      { cwd: ROOT, env: { ...process.env, QUEUE_URL: envA.url, NODE_NO_WARNINGS: '1' }, encoding: 'utf8', timeout: 10_000 },
+    );
+    check(
+      'CLI timeline 文本含四个时间行与事件明细',
+      cliTlText.status === 0 &&
+        cliTlText.stdout.includes('派发时间') &&
+        cliTlText.stdout.includes('实际启动') &&
+        cliTlText.stdout.includes('实际退出') &&
+        cliTlText.stdout.includes('结果接收') &&
+        cliTlText.stdout.includes('事件明细'),
+      cliTlText.stdout.slice(0, 300),
+    );
+  } catch (e) {
+    check('场景 5A 执行无异常', false, errText(e).split('\n').slice(0, 4).join(' | '));
+    dumpLogs('场景5A', [envA.proc, workerA].filter(Boolean) as Proc[]);
+  } finally {
+    if (workerA) await stopProc(workerA);
+    await envA.stop();
+  }
+
+  // ---------- B. 断连期间编译/结果照常，恢复后 2s 内补齐时间线 ----------
+  const portB = await freePort();
+  const envB = new ServerEnv({
+    port: portB,
+    dataFile: join(dir, 'stateB.json'),
+    capacity: 2,
+    ttl: 6000,
+    heartbeat: 800,
+    reaper: 150,
+  });
+  let workerB: Proc | null = null;
+  try {
+    await envB.start();
+    workerB = await startWorker(envB, 's5-w2', ['--verbose']);
+    // 编译 1.8s：约 0.3s 启动后立刻断连 1.4s，编译在断连窗口内自然退出
+    const DC = await submitTask(
+      envB.url,
+      { name: 'disconnect-compile', durationMs: 1800, memoryMb: 256 },
+      1,
+    );
+    await waitTaskStatus(envB.url, DC.id, 'running', 5000);
+    // 等启动观测送达（正常连通时即刻发出）
+    await waitFor(
+      '断连前 compile-started 已在时间线',
+      async () => (await getTimeline(envB.url, DC.id)).leases[0]?.startedAt !== null,
+      { timeout: 4000, interval: 80 },
+    );
+    await sleep(250);
+
+    step('停止队列服务 ~1.7s（worker 与编译持续运行，1.8s 编译将在断连窗口内退出，事件本地暂存）');
+    const stopAt = Date.now();
+    await envB.stop();
+    await sleep(1700);
+    await envB.start();
+    // 以“健康检查首次成功”作为恢复连通的基准，避免把进程拉起耗时计入补送 SLA
+    await waitFor('服务恢复健康', async () => (await api(envB.url, 'GET', '/health')).status === 200, {
+      timeout: 8000,
+      interval: 50,
+    });
+    const backAt = Date.now();
+    step(`队列服务恢复连通，断连窗口 ${backAt - stopAt}ms`);
+
+    const doneDC = await waitTaskStatus(envB.url, DC.id, 'succeeded', 12_000);
+    const tlDC = await getTimeline(envB.url, DC.id);
+    check('断连期间编译与结果提交照常完成，任务成功且仅 1 个纪元', doneDC.status === 'succeeded' && tlDC.leases.length === 1);
+    const lDC = tlDC.leases[0];
+
+    // 2 秒 SLA：从恢复连通到四类事件全部补齐
+    const filledAt = await waitFor(
+      '恢复后时间线四类事件补齐',
+      async () => {
+        const tl = await getTimeline(envB.url, DC.id);
+        const l = tl.leases[0];
+        return l.startedAt !== null && l.exitedAt !== null && l.resultAcceptedAt !== null && typeof l.dispatchedAt === 'number'
+          ? Date.now()
+          : false;
+      },
+      { timeout: 5000, interval: 50 },
+    );
+    const backfillMs = filledAt - backAt;
+    check(`断连期间事件在恢复后 2 秒内补到时间线（实测 ${backfillMs}ms）`, backfillMs < 2000, `${backfillMs}ms`);
+
+    check(
+      '补送事件归属原租约 epoch1（重启不新建租约、不改归属）',
+      tlDC.events.every((e: any) => e.leaseId === lDC.leaseId && e.epoch === 1),
+      `leaseId=${lDC.leaseId}`,
+    );
+    const idsDC = tlDC.events.map((e: any) => e.id);
+    check('补送后每个实际事件仍只出现一次（无重复）', new Set(idsDC).size === idsDC.length && idsDC.length >= 4, `n=${idsDC.length}`);
+    check(
+      '乱序还原：按发生时间排序为 派发 -> 启动 -> 退出 -> 结果接收',
+      lDC.dispatchedAt <= lDC.startedAt &&
+        lDC.startedAt <= lDC.exitedAt &&
+        lDC.exitedAt <= lDC.resultAcceptedAt,
+    );
+    // 用 worker 日志里模拟编译实际发出的停止信号时间，确定退出确实发生在断连窗口内；
+    // 而该事件的服务端记录时间在恢复之后 -> 晚到观测被正确补录
+    const dcMockEvs = extractMockEvents(getLog(workerB));
+    const dcStopSignal = dcMockEvs.filter((e) => e.type === 'compile-stopping').pop();
+    const exitedEv = tlDC.events.find((e: any) => e.type === 'compile-exited');
+    check(
+      'compile-exited 为断连期间发生、恢复后才记录的晚到观测（以模拟信号时间为准）',
+      !!dcStopSignal &&
+        dcStopSignal.ts >= stopAt - 300 &&
+        dcStopSignal.ts <= backAt + 200 &&
+        Math.abs(exitedEv.occurredAt - dcStopSignal.ts) < 1500 &&
+        exitedEv.recordedAt >= backAt - 500,
+      `signal=${dcStopSignal?.ts} occurred=${exitedEv.occurredAt} recorded=${exitedEv.recordedAt} window=[${stopAt},${backAt}]`,
+    );
+
+    // 再重启一次：事件持久化，重启后仍在、仍唯一
+    await envB.restart();
+    const tlDC2 = await getTimeline(envB.url, DC.id);
+    const idsDC2 = tlDC2.events.map((e: any) => e.id);
+    check('队列服务再次重启后时间线事件完整保留且不重复', idsDC2.length === idsDC.length && new Set(idsDC2).size === idsDC2.length);
+  } catch (e) {
+    check('场景 5B 执行无异常', false, errText(e).split('\n').slice(0, 4).join(' | '));
+    dumpLogs('场景5B', [envB.proc, workerB].filter(Boolean) as Proc[]);
+  } finally {
+    if (workerB) await stopProc(workerB);
+    await envB.stop();
+  }
+
+  // ---------- C. 乱序/重送去重、迟到观测不接收结果、不提前释放额度 ----------
+  const portC = await freePort();
+  const envC = new ServerEnv({
+    port: portC,
+    dataFile: join(dir, 'stateC.json'),
+    capacity: 1,
+    ttl: 1500,
+    heartbeat: 450,
+    reaper: 100,
+    killGrace: 300,
+  });
+  let workerC: Proc | null = null;
+  try {
+    await envC.start();
+    const FX = await submitTask(envC.url, { name: 'fence-obs-task', durationMs: 100 }, 1);
+    const claim = await api(envC.url, 'POST', '/api/claim', { workerId: 's5-fencer', concurrency: 1 });
+    check('harness 领取 fence 观测任务', claim.status === 200 && claim.json.task.id === FX.id);
+    const leaseId = claim.json.lease.id as string;
+    const token = claim.json.lease.token as string;
+
+    // 乱序：先发“退出”再发“启动”
+    const exitTs = Date.now();
+    const startTs = exitTs - 50;
+    const r1 = await api(envC.url, 'POST', `/api/leases/${leaseId}/events`, {
+      workerId: 's5-fencer', token, type: 'compile-exited', occurredAt: exitTs,
+    });
+    const r2 = await api(envC.url, 'POST', `/api/leases/${leaseId}/events`, {
+      workerId: 's5-fencer', token, type: 'compile-started', occurredAt: startTs,
+    });
+    check('乱序到达的两个观测都被接收', r1.status === 200 && r2.status === 200, `${r1.status}/${r2.status}`);
+    const tlFx = await getTimeline(envC.url, FX.id);
+    const lFx = tlFx.leases[0];
+    check('乱序到达仍归到原租约，且展示按发生时间还原（启动早于退出）', lFx.startedAt === startTs && lFx.exitedAt === exitTs, JSON.stringify({ s: lFx.startedAt, e: lFx.exitedAt }));
+
+    // 重送：同样事件再来一次（模拟重启后重发），必须幂等、只显示一次
+    const dup1 = await api(envC.url, 'POST', `/api/leases/${leaseId}/events`, {
+      workerId: 's5-fencer', token, type: 'compile-exited', occurredAt: exitTs + 9999,
+    });
+    const dup2 = await api(envC.url, 'POST', `/api/leases/${leaseId}/events`, {
+      workerId: 's5-fencer', token, type: 'compile-started', occurredAt: startTs + 9999,
+    });
+    check('重送事件返回 duplicate=true 且不新增记录', dup1.json.duplicate === true && dup2.json.duplicate === true);
+    const tlFx2 = await getTimeline(envC.url, FX.id);
+    check('重送后时间不变、每个实际事件仍只有一条', tlFx2.leases[0].startedAt === startTs && tlFx2.leases[0].exitedAt === exitTs && tlFx2.events.length === tlFx.events.length);
+
+    // 等租约过期
+    await waitFor(
+      'fence 租约过期',
+      async () => (await getTask(envC.url, FX.id)).leases.find((x: any) => x.id === leaseId)?.status === 'expired',
+      { timeout: 4000, interval: 60 },
+    );
+    // 过期后再补一条“迟到的观测”：必须能记录，但不能改变任何状态/额度
+    const late = await api(envC.url, 'POST', `/api/leases/${leaseId}/events`, {
+      workerId: 's5-fencer', token, type: 'compile-exited', occurredAt: exitTs, detail: { late: true },
+    });
+    check('过期租约的迟到观测仍被幂等记录（不报错）', late.status === 200);
+    let st = (await api(envC.url, 'GET', '/api/stats')).json;
+    check('迟到观测不提前释放额度：expired 租约仍占满 capacity=1（draining=1, held=1）', st.drainingQuota === 1 && st.heldQuota === 1, `draining=${st.drainingQuota} held=${st.heldQuota}`);
+
+    // 迟到的结果绝不能被接收
+    const stale = await api(envC.url, 'POST', `/api/leases/${leaseId}/complete`, {
+      workerId: 's5-fencer', token, ok: true, result: { output: 'late result' },
+    });
+    check('迟到的过期结果被拒绝 409', stale.status === 409, `status=${stale.status}`);
+    const tlFx3 = await getTimeline(envC.url, FX.id);
+    check('时间线记录 result-rejected 且仍无 result-accepted', tlFx3.leases[0].resultRejectedAt !== null && tlFx3.leases[0].resultAcceptedAt === null);
+    st = (await api(envC.url, 'GET', '/api/stats')).json;
+    check('结果被拒后额度依旧未释放（必须等 ended 确认）', st.heldQuota === 1 && st.drainingQuota === 1, `held=${st.heldQuota}`);
+
+    // 结束确认后额度才回收、任务重新排队
+    const ended = await api(envC.url, 'POST', `/api/leases/${leaseId}/ended`, {
+      workerId: 's5-fencer', token, reason: 'fenced-exit', signal: 'SIGKILL', exitCode: null,
+    });
+    check('ended 确认后任务重新排队', ended.status === 200 && ended.json.requeued === true);
+    st = (await api(envC.url, 'GET', '/api/stats')).json;
+    check('只有 ended 才释放额度：heldQuota 回到 0', st.heldQuota === 0, `held=${st.heldQuota}`);
+
+    // 重启后再验证一次事件归属与唯一性（跨重启重放场景）
+    await envC.restart();
+    const tlFx4 = await getTimeline(envC.url, FX.id);
+    const idsC = tlFx4.events.map((e: any) => e.id);
+    check('重启后 fence 任务时间线全部事件仍唯一且仍归属原 epoch1 租约', new Set(idsC).size === idsC.length && tlFx4.events.every((e: any) => e.leaseId === leaseId && e.epoch === 1));
+
+    workerC = await startWorker(envC, 's5-w3', ['--verbose']);
+    const fxDone = await waitTaskStatus(envC.url, FX.id, 'succeeded', 10_000);
+    check('fence 任务由真实 worker epoch2 完成', fxDone.leases.length === 2 && fxDone.result?.attempt === 2);
+    const tlFinal = await getTimeline(envC.url, FX.id);
+    const allIds = tlFinal.events.map((e: any) => e.id);
+    check('两个纪元的全部事件全局唯一、无重复', new Set(allIds).size === allIds.length, `n=${allIds.length}`);
+    check('epoch1 保留 rejected 记录、epoch2 有 accepted 记录', tlFinal.leases[0].resultRejectedAt !== null && tlFinal.leases[1].resultAcceptedAt !== null);
+
+    const cliText = spawnSync(
+      process.execPath,
+      [CLI_JS, 'timeline', FX.id],
+      { cwd: ROOT, env: { ...process.env, QUEUE_URL: envC.url, NODE_NO_WARNINGS: '1' }, encoding: 'utf8', timeout: 10_000 },
+    );
+    check(
+      'CLI timeline 展示两个纪元：#1 结果被拒（未接收）、#2 完整四时间点无待确认',
+      cliText.status === 0 &&
+        cliText.stdout.includes('#1') &&
+        cliText.stdout.includes('#2') &&
+        cliText.stdout.includes('结果被拒') &&
+        cliText.stdout.includes('结果接收'),
+      cliText.stdout.slice(0, 500),
+    );
+    // epoch1 的结果是被拒而非接收，故其“结果接收”显示待确认是正确语义；
+    // 真正完成的 epoch2 不应再有任何待确认
+    const epoch2Section = cliText.stdout.split('执行纪元 #2')[1] ?? '';
+    check('成功的 epoch2 时间线四个时间点全部有证据、无待确认', !epoch2Section.includes('待确认') && epoch2Section.includes('结果接收'), epoch2Section.slice(0, 300));
+  } catch (e) {
+    check('场景 5C 执行无异常', false, errText(e).split('\n').slice(0, 4).join(' | '));
+    dumpLogs('场景5C', [envC.proc, workerC].filter(Boolean) as Proc[]);
+  } finally {
+    if (workerC) await stopProc(workerC);
+    await envC.stop();
+  }
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main(): Promise<void> {
@@ -735,6 +1139,7 @@ async function main(): Promise<void> {
     await scenarioTakeover(tempRoot);
     await scenarioRestartActiveLease(tempRoot);
     await scenarioFencingAndCli(tempRoot);
+    await scenarioTimelineEvents(tempRoot);
   } catch (e) {
     check('测试主流程无未捕获异常', false, errText(e));
   } finally {

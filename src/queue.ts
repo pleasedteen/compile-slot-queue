@@ -19,8 +19,11 @@ import {
   type LeaseRecord,
   type PublicTask,
   type QueueStats,
+  type TaskEvent,
   type TaskRecord,
   type TaskResult,
+  type TaskTimelineView,
+  type WorkerObservationType,
 } from './types';
 import { newControlId, newLeaseId, newToken } from './util';
 
@@ -263,6 +266,21 @@ export class QueueService {
     task.status = 'running';
     task.currentLeaseId = lease.id;
     task.updatedAt = now;
+    // 派发事件：确定性 id，与租约一一对应，重启/重放都不会重复
+    this.appendEvent(
+      {
+        id: this.serverEventId(lease.id, 'dispatched'),
+        taskId: task.id,
+        leaseId: lease.id,
+        epoch: lease.epoch,
+        type: 'dispatched',
+        occurredAt: now,
+        recordedAt: now,
+        source: 'server',
+        workerId,
+      },
+      false,
+    );
     return lease;
   }
 
@@ -311,24 +329,27 @@ export class QueueService {
     const now = Date.now();
 
     if (lease.status === 'expired') {
-      throw new HttpError(409, 'LEASE_EXPIRED', '租约已超时，结果不予接受；请确认执行已结束');
+      this.rejectLateResult(task, lease, now, 'LEASE_EXPIRED', '租约已超时，结果不予接受；请确认执行已结束');
     }
     if (lease.status !== 'active') {
-      throw new HttpError(409, 'LEASE_FENCED', `租约已失效（${lease.status}），结果不予接受`, {
-        leaseStatus: lease.status,
-        epoch: lease.epoch,
-      });
+      this.rejectLateResult(
+        task,
+        lease,
+        now,
+        'LEASE_FENCED',
+        `租约已失效（${lease.status}），结果不予接受`,
+        { leaseStatus: lease.status, epoch: lease.epoch },
+      );
     }
     if (now > lease.expiresAt) {
       lease.status = 'expired';
       lease.expiredAt = now;
-      this.pushCancel(task, lease, 'lease-timeout-on-complete');
-      this.store.save();
-      throw new HttpError(409, 'LEASE_EXPIRED', '租约已超时，结果不予接受；请确认执行已结束');
+      this.pushCancel(task, lease, 'lease-timeout-on-complete', false);
+      this.rejectLateResult(task, lease, now, 'LEASE_EXPIRED', '租约已超时，结果不予接受；请确认执行已结束');
     }
     // 双重保险：当前指针必须仍是该租约
     if (task.currentLeaseId !== lease.id || task.status !== 'running') {
-      throw new HttpError(409, 'LEASE_FENCED', '该租约已不是任务的当前租约');
+      this.rejectLateResult(task, lease, now, 'LEASE_FENCED', '该租约已不是任务的当前租约');
     }
 
     lease.status = 'completed';
@@ -353,8 +374,54 @@ export class QueueService {
       task.status = 'failed';
       task.error = payload.error ?? '工作进程报告执行失败';
     }
+    // 结果实际接收事件（与状态转移同一次落盘，保证一致）
+    this.appendEvent(
+      {
+        id: this.serverEventId(lease.id, 'result-accepted'),
+        taskId: task.id,
+        leaseId: lease.id,
+        epoch: lease.epoch,
+        type: 'result-accepted',
+        occurredAt: now,
+        recordedAt: now,
+        source: 'server',
+        workerId,
+        detail: { ok: payload.ok },
+      },
+      false,
+    );
     this.store.save();
     return publicTask(task);
+  }
+
+  /**
+   * 迟到结果的统一拒绝路径：只记录 result-rejected 观测事件，
+   * 不改变租约状态机与配额记账（expired 租约仍占额度，必须等 ended 确认）。
+   */
+  private rejectLateResult(
+    task: TaskRecord,
+    lease: LeaseRecord,
+    now: number,
+    code: string,
+    message: string,
+    extra?: Record<string, unknown>,
+  ): never {
+    this.appendEvent(
+      {
+        id: this.serverEventId(lease.id, 'result-rejected'),
+        taskId: task.id,
+        leaseId: lease.id,
+        epoch: lease.epoch,
+        type: 'result-rejected',
+        occurredAt: now,
+        recordedAt: now,
+        source: 'server',
+        workerId: lease.workerId,
+        detail: { code, ...(extra ?? {}) },
+      },
+      true,
+    );
+    throw new HttpError(409, code, message, extra);
   }
 
   /**
@@ -399,6 +466,119 @@ export class QueueService {
     }
     this.store.save();
     return { task: publicTask(task), lease: stripToken(lease), requeued, idempotent: false };
+  }
+
+  // ---------------------------------------------------------------- 时间线观测
+
+  /**
+   * 接收 worker 对一次执行的实际启停观测（compile-started / compile-exited）。
+   *
+   * 关键语义：
+   *  - 只记录“事实观测”，**不改变租约状态、不释放额度、不接受结果**：
+   *    迟到的观测不能让过期结果被接收，也不能提前释放尚未确认结束的执行额度；
+   *  - 仍校验 workerId + token，保证只有原租约持有者能写这条租约的时间线；
+   *  - 即使租约已 expired/ended/completed 也照常记录（断连期间的事件会晚到）；
+   *  - 幂等：同一 (leaseId,type) 的确定性 id 只落一次，重送返回 duplicate=true；
+   *  - 事件归属原租约：乱序到达也只按 leaseId 归位，展示时按 occurredAt 排序。
+   */
+  recordObservation(
+    leaseId: string,
+    workerId: string,
+    token: string,
+    body: { eventId?: unknown; type?: unknown; occurredAt?: unknown; detail?: unknown },
+  ): { event: TaskEvent; duplicate: boolean } {
+    const { task, lease } = this.findLease(leaseId);
+    this.authorize(lease, workerId, token);
+
+    const type = body.type;
+    if (type !== 'compile-started' && type !== 'compile-exited') {
+      throw new HttpError(400, 'BAD_EVENT_TYPE', `不支持的观测事件类型: ${String(type)}`);
+    }
+    const occurredAt =
+      typeof body.occurredAt === 'number' && Number.isFinite(body.occurredAt)
+        ? Math.trunc(body.occurredAt)
+        : Date.now();
+
+    // 幂等键以租约+类型为准：同一执行纪元的同一实际事件只有一条记录；
+    // 客户端自带 eventId 仅作为附带信息，不参与去重，避免伪造重复。
+    const eventId = this.workerEventId(lease.id, type);
+    const existing = this.state.events.find((e) => e.id === eventId);
+    if (existing) {
+      return { event: existing, duplicate: true };
+    }
+
+    const event: TaskEvent = {
+      id: eventId,
+      taskId: task.id,
+      leaseId: lease.id,
+      epoch: lease.epoch,
+      type,
+      occurredAt,
+      recordedAt: Date.now(),
+      source: `worker:${workerId}`,
+      workerId,
+      detail:
+        body.detail && typeof body.detail === 'object' && !Array.isArray(body.detail)
+          ? (body.detail as Record<string, unknown>)
+          : undefined,
+    };
+    this.appendEvent(event, true);
+    return { event, duplicate: false };
+  }
+
+  /** 任务时间线视图：按租约纪元分组，缺证据的时间点为 null（CLI 显示“待确认”） */
+  timeline(taskId: string, now: number = Date.now()): TaskTimelineView {
+    const task = this.getTask(taskId);
+    const events = this.state.events
+      .filter((e) => e.taskId === task.id)
+      .sort((a, b) => a.occurredAt - b.occurredAt || a.id.localeCompare(b.id));
+
+    const leases = task.leases.map((lease) => {
+      const mine = events.filter((e) => e.leaseId === lease.id);
+      const findTime = (type: TaskEvent['type']): number | null =>
+        mine.find((e) => e.type === type)?.occurredAt ?? null;
+      const view = {
+        leaseId: lease.id,
+        epoch: lease.epoch,
+        workerId: lease.workerId,
+        leaseStatus: lease.status,
+        dispatchedAt: lease.createdAt,
+        startedAt: findTime('compile-started'),
+        exitedAt: findTime('compile-exited'),
+        resultAcceptedAt: findTime('result-accepted'),
+        resultRejectedAt: findTime('result-rejected'),
+        events: mine,
+      };
+      return view;
+    });
+
+    return {
+      taskId: task.id,
+      seq: task.seq,
+      status: task.status,
+      quota: task.quota,
+      serverTime: now,
+      leases,
+      events,
+    };
+  }
+
+  // ---------------------------------------------------------------- 事件存储
+
+  /** 追加事件并按 id 去重（幂等）。save=false 时由调用方合并到同一次落盘。 */
+  private appendEvent(event: TaskEvent, save: boolean): void {
+    const s = this.state;
+    if (s.events.some((e) => e.id === event.id)) return;
+    s.events.push(event);
+    if (save) this.store.save();
+  }
+
+  private serverEventId(leaseId: string, type: string): string {
+    return `srv:${leaseId}:${type}`;
+  }
+
+  private workerEventId(leaseId: string, type: WorkerObservationType): string {
+    return `wkr:${leaseId}:${type}`;
   }
 
   // ---------------------------------------------------------------- 控制通道

@@ -111,6 +111,47 @@ export interface WorkerRecord {
   lastSeenAt: number;
 }
 
+/**
+ * 任务时间线上的事件类型。
+ * - dispatched       : 服务端派发（租约创建）的时间
+ * - compile-started  : worker 观测到模拟编译“实际启动”的时间（来自子进程启停信号）
+ * - compile-exited   : worker 观测到模拟编译“实际退出”的时间（子进程 close 证据）
+ * - result-accepted  : 服务端实际接收结果的时间
+ * - result-rejected  : 结果被 fencing 拒绝的时间（过期/失效租约的迟到结果）
+ */
+export type TaskEventType =
+  | 'dispatched'
+  | 'compile-started'
+  | 'compile-exited'
+  | 'result-accepted'
+  | 'result-rejected';
+
+/** worker 允许上报的观测事件（只记录事实，不改变租约状态/额度） */
+export type WorkerObservationType = 'compile-started' | 'compile-exited';
+
+/**
+ * 时间线事件。每个“实际事件”在全局只有一条记录：
+ * id 是幂等键，重送/乱序/服务重启都不会产生重复，且始终归属到原租约。
+ */
+export interface TaskEvent {
+  /** 幂等键：同一实际事件永久唯一（服务端事件确定性生成，worker 事件按租约+类型生成） */
+  id: string;
+  taskId: string;
+  /** 归属的原租约 id：即使重送、乱序到达或队列服务重启，也归到这条租约 */
+  leaseId: string;
+  /** 租约执行纪元，冗余存储便于按纪元分组展示 */
+  epoch: number;
+  type: TaskEventType;
+  /** 事件实际发生时间（epoch ms）；时间线展示按此排序，乱序到达也能还原 */
+  occurredAt: number;
+  /** 服务端收到并落盘的时间（晚到的观测记录 occurredAt 早于 recordedAt） */
+  recordedAt: number;
+  /** 事件来源：server 或 worker:<workerId> */
+  source: string;
+  workerId?: string;
+  detail?: Record<string, unknown>;
+}
+
 export interface ControlMessage {
   id: string;
   workerId: string;
@@ -130,6 +171,8 @@ export interface PersistentState {
   workers: Record<string, WorkerRecord>;
   /** 尚未被工作进程取走确认的控制消息 */
   controls: ControlMessage[];
+  /** 任务时间线事件（追加为主，按 id 幂等），重启后完整保留 */
+  events: TaskEvent[];
 }
 
 /** 对外（查询 API）暴露的租约视图：绝不携带 token */
@@ -149,6 +192,37 @@ export interface PublicTask {
   result?: TaskResult;
   error?: string;
   finishedAt?: number;
+}
+
+/** 单个执行纪元（租约）的时间线视图 */
+export interface LeaseTimelineView {
+  leaseId: string;
+  epoch: number;
+  workerId: string;
+  leaseStatus: LeaseStatus;
+  /** 派发时间（一定存在：有租约即有派发） */
+  dispatchedAt: number;
+  /** 编译实际启动时间；无证据（只派发未确认启动）时为 null，CLI 展示“待确认” */
+  startedAt: number | null;
+  /** 编译实际退出时间；无证据时为 null，CLI 展示“待确认” */
+  exitedAt: number | null;
+  /** 结果实际接收时间；未被接收时为 null */
+  resultAcceptedAt: number | null;
+  /** 结果被拒绝时间（迟到的过期结果等） */
+  resultRejectedAt: number | null;
+  events: TaskEvent[];
+}
+
+export interface TaskTimelineView {
+  taskId: string;
+  seq: number;
+  status: TaskStatus;
+  quota: number;
+  serverTime: number;
+  /** 按 epoch 顺序的每个租约的时间线 */
+  leases: LeaseTimelineView[];
+  /** 全部事件（按 occurredAt 排序，乱序到达也已还原） */
+  events: TaskEvent[];
 }
 
 export interface StatsTaskLine {

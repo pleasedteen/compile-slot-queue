@@ -60,6 +60,26 @@ interface Execution {
   renewing: boolean;
   renewTimer?: NodeJS.Timeout;
   killGraceTimer?: NodeJS.Timeout;
+  /** 模拟编译实际启动时间：优先取子进程 MOCK_EVENT 信号时间，无信号时用 spawn 时间兜底 */
+  mockStartedAt: number | null;
+  /** 模拟编译实际停止信号时间（自然退出/收到终止信号）；SIGKILL 等场景可能为 null */
+  mockStoppingAt: number | null;
+  /** compile-started 观测是否已入队（保证每个实际事件只发一次） */
+  startedEventQueued: boolean;
+}
+
+/** 待发给服务端的时间线观测事件；断连期间留在内存队列，恢复后补送 */
+interface PendingEvent {
+  leaseId: string;
+  token: string;
+  workerId: string;
+  type: 'compile-started' | 'compile-exited';
+  /** 事件实际发生时间（不是发送时间），服务端按它还原时间线顺序 */
+  occurredAt: number;
+  detail?: Record<string, unknown>;
+  enqueuedAt: number;
+  /** 是否已有一个请求在途（避免并发补送时重复发送同一条） */
+  inFlight: boolean;
 }
 
 const MOCK_SCRIPT = join(__dirname, 'mock-compile.js');
@@ -69,6 +89,8 @@ async function main(): Promise<void> {
   const cfg = loadWorkerConfig();
   const log = (msg: string) => console.log(`[worker ${cfg.workerId}] ${msg}`);
   const active = new Map<string, Execution>();
+  /** 断连期间积压的时间线观测事件；服务恢复后按节拍尽快补送（2s 内到齐） */
+  const pendingEvents: PendingEvent[] = [];
   let stopping = false;
   let tickBusy = false;
 
@@ -114,6 +136,83 @@ async function main(): Promise<void> {
     throw new Error(`终态上报持续失败: ${path}`);
   }
 
+  /**
+   * 把一次实际启停观测放入待发队列。
+   * 去重在服务端按 (leaseId,type) 兜底；本端用 startedEventQueued/close 保证
+   * 同一执行的每种事件只入队一次，避免无意义重发。
+   */
+  function enqueueEvent(ev: Omit<PendingEvent, 'inFlight'>): void {
+    pendingEvents.push({ ...ev, inFlight: false });
+    kickEventFlusher();
+  }
+
+  /**
+   * 事件补送循环（并发，每条事件独立在途）：
+   *  - 网络错误/5xx：事件留在队列，100ms 后重试；单条请求超时短（700ms），
+   *    一个挂起的请求不会堵住其他事件，服务一恢复整批事件几乎同时送达；
+   *  - 4xx（鉴权失败/类型错误等永久失败）：记录后丢弃，避免无限堆积；
+   *  - 服务端按 (leaseId,type) 幂等去重，并发/重发都安全。
+   * 因此服务恢复连通后，断连期间积压的事件通常在数百毫秒内补齐，
+   * 满足“2 秒内补到时间线”的要求。
+   */
+  async function flushPendingEvents(): Promise<void> {
+    const due = pendingEvents.filter((e) => !e.inFlight);
+    if (due.length === 0) return;
+    await Promise.all(
+      due.map(async (ev) => {
+        ev.inFlight = true;
+        let r: { status: number; json: any };
+        try {
+          r = await httpCall(
+            'POST',
+            `/api/leases/${encodeURIComponent(ev.leaseId)}/events`,
+            {
+              workerId: ev.workerId,
+              token: ev.token,
+              type: ev.type,
+              occurredAt: ev.occurredAt,
+              detail: ev.detail,
+            },
+            700,
+          );
+        } catch (e) {
+          // 队列服务不可达（重启/断连）：保留事件，100ms 后重试
+          ev.inFlight = false;
+          if (!stopping) log(`时间线事件暂存中（${errText(e)}），服务恢复后补送: ${ev.type} lease=${ev.leaseId}`);
+          setTimeout(safeFlush, 100).unref();
+          return;
+        }
+        if (r.status >= 500) {
+          ev.inFlight = false;
+          log(`时间线事件收到 ${r.status}，保留待重试: ${ev.type}`);
+          setTimeout(safeFlush, 100).unref();
+          return;
+        }
+        if (r.status >= 400) {
+          // 永久失败（如租约/令牌已失效）：服务端去重本就幂等，记录后丢弃
+          log(`时间线事件被拒绝 status=${r.status} ${ev.type} lease=${ev.leaseId}，不再重试`);
+        } else if (r.json?.duplicate === true && cfg.verbose) {
+          log(`时间线事件重复送达已去重: ${ev.type} lease=${ev.leaseId}`);
+        }
+        const idx = pendingEvents.indexOf(ev);
+        if (idx >= 0) pendingEvents.splice(idx, 1);
+      }),
+    );
+  }
+
+  let eventFlushTimer: NodeJS.Timeout | undefined;
+  /** 吞掉补送循环的偶发异常，保证后台定时器/重试不会产生未处理拒绝 */
+  function safeFlush(): void {
+    flushPendingEvents().catch((e) => log(`时间线补送异常（已忽略，下轮重试）: ${errText(e)}`));
+  }
+  function kickEventFlusher(): void {
+    safeFlush();
+    if (eventFlushTimer) return;
+    // 兜底节拍：即使没有新事件触发 kick，也会周期性尝试清空积压
+    eventFlushTimer = setInterval(safeFlush, 150);
+    eventFlushTimer.unref();
+  }
+
   function appendCap(prev: string, chunk: Buffer): string {
     const next = prev + chunk.toString('utf8');
     return next.length > OUTPUT_CAP ? next.slice(next.length - OUTPUT_CAP) : next;
@@ -125,6 +224,21 @@ async function main(): Promise<void> {
     try {
       const parsed = JSON.parse(lines[lines.length - 1].slice('MOCK_RESULT '.length));
       return parsed as { ok: boolean; result?: TaskResult; error?: string };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 解析模拟编译子进程发出的最新一条 MOCK_EVENT 启停信号 */
+  function parseMockEvent(stdout: string): { type: string; ts?: number; [k: string]: unknown } | null {
+    const lines = stdout.split(/\r?\n/).filter((l) => l.startsWith('MOCK_EVENT '));
+    if (lines.length === 0) return null;
+    try {
+      return JSON.parse(lines[lines.length - 1].slice('MOCK_EVENT '.length)) as {
+        type: string;
+        ts?: number;
+        [k: string]: unknown;
+      };
     } catch {
       return null;
     }
@@ -158,12 +272,43 @@ async function main(): Promise<void> {
       abortRequested: false,
       deliveryStarted: false,
       renewing: false,
+      mockStartedAt: null,
+      mockStoppingAt: null,
+      startedEventQueued: false,
     };
     active.set(lease.id, ex);
 
     child.stdout?.on('data', (chunk: Buffer) => {
       ex.stdout = appendCap(ex.stdout, chunk);
       if (cfg.verbose) process.stdout.write(`[mock ${task.id}#${lease.epoch}] ${chunk}`);
+      // 实时采集模拟编译的启停信号：正常连通时启动观测即刻送达
+      const text = chunk.toString('utf8');
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.startsWith('MOCK_EVENT ')) continue;
+        try {
+          const ev = JSON.parse(line.slice('MOCK_EVENT '.length)) as { type?: string; ts?: number };
+          const ts = typeof ev.ts === 'number' ? ev.ts : Date.now();
+          if (ev.type === 'compile-started') {
+            ex.mockStartedAt = ts;
+            if (!ex.startedEventQueued) {
+              ex.startedEventQueued = true;
+              enqueueEvent({
+                leaseId: ex.leaseId,
+                token: ex.token,
+                workerId: cfg.workerId,
+                type: 'compile-started',
+                occurredAt: ts,
+                detail: { childPid: ex.child.pid },
+                enqueuedAt: Date.now(),
+              });
+            }
+          } else if (ev.type === 'compile-stopping') {
+            ex.mockStoppingAt = ts;
+          }
+        } catch {
+          /* 单行解析失败不影响 MOCK_RESULT 主流程 */
+        }
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       ex.stderr = appendCap(ex.stderr, chunk);
@@ -202,6 +347,8 @@ async function main(): Promise<void> {
       });
       if (r.status === 200) {
         if (cfg.verbose) log(`续租成功 ${ex.taskId} epoch=${ex.epoch} expiresAt=${r.json.expiresAt}`);
+        // 续租成功即连通性恢复的信号：立刻尝试补送断连期间积压的时间线事件
+        kickEventFlusher();
         return;
       }
       const code = r.json?.error?.code ?? `HTTP_${r.status}`;
@@ -251,6 +398,47 @@ async function main(): Promise<void> {
     ex.deliveryStarted = true;
     if (ex.renewTimer) clearInterval(ex.renewTimer);
     if (ex.killGraceTimer) clearTimeout(ex.killGraceTimer);
+
+    // close 是“实际退出”的最终证据（即使 SIGKILL 导致没有 stopping 信号）。
+    // 再解析一遍完整 stdout，兜底 data 事件分片/断连期间漏掉的启停信号。
+    const lastEvent = parseMockEvent(ex.stdout);
+    if (lastEvent) {
+      if (lastEvent.type === 'compile-started' && typeof lastEvent.ts === 'number') {
+        ex.mockStartedAt ??= lastEvent.ts;
+      }
+      if (lastEvent.type === 'compile-stopping' && typeof lastEvent.ts === 'number') {
+        ex.mockStoppingAt ??= lastEvent.ts;
+      }
+    }
+    // 极端情况（子进程没发启动信号就退出）：用 spawn 时间作为启动证据兜底，
+    // 仍然区分于服务端派发时间，避免把“已派发”误判成“已实际启动”。
+    if (!ex.startedEventQueued) {
+      ex.startedEventQueued = true;
+      ex.mockStartedAt ??= ex.startedAt;
+      enqueueEvent({
+        leaseId: ex.leaseId,
+        token: ex.token,
+        workerId: cfg.workerId,
+        type: 'compile-started',
+        occurredAt: ex.mockStartedAt,
+        detail: { childPid: ex.child.pid, note: 'fallback:spawn-time' },
+        enqueuedAt: Date.now(),
+      });
+    }
+    // 实际退出观测：优先子进程 stopping 信号时间，否则用 close 时间
+    const exitedAt = ex.mockStoppingAt ?? Date.now();
+    enqueueEvent({
+      leaseId: ex.leaseId,
+      token: ex.token,
+      workerId: cfg.workerId,
+      type: 'compile-exited',
+      occurredAt: exitedAt,
+      detail: { exitCode: code, signal: signal ?? null },
+      enqueuedAt: Date.now(),
+    });
+    log(
+      `编译实际退出 task=${ex.taskId} epoch=${ex.epoch} code=${code} signal=${signal} 启动=${ex.mockStartedAt ?? '-'} 退出=${exitedAt}`,
+    );
 
     const tail = (ex.stderr || ex.stdout).replace(/\s+/g, ' ').slice(-2000);
 
